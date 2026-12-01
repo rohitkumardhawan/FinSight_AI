@@ -194,38 +194,63 @@ export const VerdictOwnershipView: React.FC<VerdictOwnershipViewProps> = ({ tick
   const [txSortKey, setTxSortKey] = useState<'date' | 'shares' | 'value_cr'>('date');
   const [txSortAsc, setTxSortAsc] = useState<boolean>(false);
 
+  const requestSeqRef = React.useRef<number>(0);
+
   const fetchAll = async (forceRefresh: boolean = false) => {
+    const reqId = ++requestSeqRef.current;
     const cachedRec = !forceRefresh ? peekCachedJson<RecommendationPayload>(recUrl) : null;
     const cachedOwn = !forceRefresh ? peekCachedJson<OwnershipPayload>(ownUrl) : null;
 
     if (forceRefresh) {
       setRefreshing(true);
     } else if (!cachedRec || !cachedOwn) {
+      if (!cachedRec) setRecData(null);
+      if (!cachedOwn) setOwnData(null);
       setLoading(true);
+    } else {
+      setRecData(cachedRec);
+      setOwnData(cachedOwn);
+      setLoading(false);
     }
     setError(null);
     setRecError(null);
 
+    let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
     try {
-      const [recRes, ownRes] = await Promise.allSettled([
-        cachedRec ??
-          cachedFetchJson<RecommendationPayload>(
-            forceRefresh ? `${recUrl}?refresh=true` : recUrl,
-            { forceRefresh, timeoutMs: 20000 }
-          ),
-        cachedOwn ??
-          cachedFetchJson<OwnershipPayload>(
-            forceRefresh ? `${ownUrl}?refresh=true` : ownUrl,
-            { forceRefresh, timeoutMs: 20000 }
-          ),
-      ]);
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timeoutHandle = setTimeout(() => {
+          reject(new Error('Request timed out after 20s while loading Verdict & Ownership. Click Retry.'));
+        }, 20000);
+      });
+
+      const [recRes, ownRes] = (await Promise.race([
+        Promise.allSettled([
+          cachedRec
+            ? Promise.resolve(cachedRec)
+            : cachedFetchJson<RecommendationPayload>(
+                forceRefresh ? `${recUrl}?refresh=true` : recUrl,
+                { forceRefresh, timeoutMs: 20000 }
+              ),
+          cachedOwn
+            ? Promise.resolve(cachedOwn)
+            : cachedFetchJson<OwnershipPayload>(
+                forceRefresh ? `${ownUrl}?refresh=true` : ownUrl,
+                { forceRefresh, timeoutMs: 20000 }
+              ),
+        ]),
+        timeoutPromise,
+      ])) as [PromiseSettledResult<RecommendationPayload>, PromiseSettledResult<OwnershipPayload>];
+
+      if (requestSeqRef.current !== reqId) return;
 
       if (recRes.status === 'fulfilled') {
         setRecData(recRes.value);
       } else {
         setRecError(recRes.reason?.message || 'Quantitative verdict unavailable.');
       }
-      if (ownRes.status === 'fulfilled') setOwnData(ownRes.value);
+      if (ownRes.status === 'fulfilled') {
+        setOwnData(ownRes.value);
+      }
 
       if (recRes.status === 'rejected' && ownRes.status === 'rejected') {
         const msg =
@@ -235,15 +260,24 @@ export const VerdictOwnershipView: React.FC<VerdictOwnershipViewProps> = ({ tick
         setError(msg);
       }
     } catch (err: any) {
-      setError(err?.message || 'Failed to load Verdict & Ownership data.');
+      if (requestSeqRef.current !== reqId) return;
+      const msg = err?.message || 'Failed to load Verdict & Ownership data.';
+      setError(msg);
+      setRecError((prev) => prev || msg);
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+      if (requestSeqRef.current === reqId) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
   };
 
   useEffect(() => {
     fetchAll(false);
+    return () => {
+      requestSeqRef.current += 1;
+    };
   }, [sym]);
 
   const sortedInsiderTxs = useMemo(() => {

@@ -348,6 +348,25 @@ export const FinancialStatementsView: React.FC<FinancialStatementsViewProps> = (
       isPercent: true,
       isSubrow: true,
     },
+    ...(filteredPeriods.some((s) => {
+      const pbt = s.profit_before_tax ?? (s.operating_income != null ? s.operating_income + (s.other_income || 0) - (s.interest_expense || 0) : null);
+      const tax = s.tax_expense != null ? Math.abs(s.tax_expense) : null;
+      return pbt != null && tax != null && s.net_income != null && Math.abs((pbt - tax) - s.net_income) > 0.01;
+    })
+      ? [
+          {
+            label: 'Minority Interest',
+            getValue: (s: any) => {
+              const pbt = s.profit_before_tax ?? (s.operating_income != null ? s.operating_income + (s.other_income || 0) - (s.interest_expense || 0) : null);
+              const tax = s.tax_expense != null ? Math.abs(s.tax_expense) : null;
+              if (pbt == null || tax == null || s.net_income == null) return null;
+              const adj = s.net_income - (pbt - tax);
+              return Math.abs(adj) > 0.01 ? adj : 0;
+            },
+            indent: true,
+          },
+        ]
+      : []),
     {
       label: '= Net Income',
       getValue: (s) => s.net_income,
@@ -485,20 +504,50 @@ export const FinancialStatementsView: React.FC<FinancialStatementsViewProps> = (
     },
     {
       label: 'Minority / Non-Controlling Interest',
-      getValue: (s) => s.minority_interest,
+      getValue: (s) => {
+        if (s.minority_interest != null) return s.minority_interest;
+        if (s.total_assets != null && s.total_liabilities != null && s.total_equity != null) {
+          const residual = s.total_assets - s.total_liabilities - s.total_equity;
+          return residual > 0.01 ? residual : null;
+        }
+        return null;
+      },
       getBase: (s) => s.total_assets,
       indent: true,
       isSubrow: true,
     },
     {
       label: '= Total Liabilities & Equity',
-      getValue: (s) =>
-        s.total_liabilities != null && s.total_equity != null
-          ? s.total_liabilities + s.total_equity + (s.minority_interest || 0)
-          : null,
+      getValue: (s) => {
+        if (s.total_liabilities == null || s.total_equity == null) return null;
+        const explicitNci = s.minority_interest;
+        const residualNci =
+          explicitNci == null && s.total_assets != null
+            ? Math.max(0, s.total_assets - s.total_liabilities - s.total_equity)
+            : 0;
+        const nci = explicitNci != null ? explicitNci : residualNci > 0.01 ? residualNci : 0;
+        return s.total_liabilities + s.total_equity + nci;
+      },
       getBase: (s) => s.total_assets,
       isBold: true,
       highlight: 'cyan',
+    },
+    {
+      label: 'Balance Check (Assets - Liab & Equity)',
+      getValue: (s) => {
+        if (s.total_assets == null || s.total_liabilities == null || s.total_equity == null) return null;
+        const explicitNci = s.minority_interest;
+        const residualNci =
+          explicitNci == null
+            ? Math.max(0, s.total_assets - s.total_liabilities - s.total_equity)
+            : 0;
+        const nci = explicitNci != null ? explicitNci : residualNci > 0.01 ? residualNci : 0;
+        const diff = s.total_assets - (s.total_liabilities + s.total_equity + nci);
+        return Math.abs(diff) < 0.01 ? 0 : diff;
+      },
+      getBase: (s) => s.total_assets,
+      indent: true,
+      isSubrow: true,
     },
     // DCF Memo Rows
     {

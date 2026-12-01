@@ -176,13 +176,13 @@ def calculate_recommendation(
     if include_live_ownership:
         try:
             from app.services.ownership_engine import get_company_ownership
-            ownership_data = get_company_ownership(clean_sym, db=db, company=company, force_refresh=force_refresh)
+            ownership_data = get_company_ownership(clean_sym, db=db, company=company, force_refresh=force_refresh) or {}
         except Exception as own_err:
             logger.debug(f"Ownership lookup warning in recommendation engine ({clean_sym}): {own_err}")
     else:
         from app.services.ownership_engine import _OWNERSHIP_CACHE
         if clean_sym in _OWNERSHIP_CACHE:
-            ownership_data = _OWNERSHIP_CACHE[clean_sym][0]
+            ownership_data = _OWNERSHIP_CACHE[clean_sym][0] or {}
 
     # =========================================================
     # Extract Key Fundamental Metrics

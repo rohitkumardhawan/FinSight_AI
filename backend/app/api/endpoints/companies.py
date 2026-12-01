@@ -88,7 +88,7 @@ def _build_compact_verdict(company: Company, orm_periods: List[FinancialPeriod],
             dcf_upside = rec.get("dcf_upside_pct")
 
         consensus = rec.get("analyst_consensus") or {}
-        return {
+        return sanitize_floats({
             "verdict": rec.get("verdict"),
             "rating": rec.get("rating"),
             "rating_color": rec.get("rating_color"),
@@ -97,7 +97,7 @@ def _build_compact_verdict(company: Company, orm_periods: List[FinancialPeriod],
             "dcf_upside_pct": dcf_upside,
             "street_target_mean": consensus.get("target_mean"),
             "analyst_count": consensus.get("analyst_count"),
-        }
+        })
     except Exception as exc:
         logger.debug(f"Compact verdict helper warning for {symbol_clean}: {exc}")
         return None

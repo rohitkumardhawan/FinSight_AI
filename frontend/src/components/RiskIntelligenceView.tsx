@@ -105,40 +105,51 @@ export const RiskIntelligenceView: React.FC<RiskIntelligenceViewProps> = ({
   const [data, setData] = useState<RiskData | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
-  const abortControllerRef = React.useRef<AbortController | null>(null);
+  const requestSeqRef = React.useRef<number>(0);
 
   const sym = ticker || 'ASIANPAINT.NS';
 
   const loadRiskData = async (forceRefresh: boolean = false) => {
+    const reqId = ++requestSeqRef.current;
     const riskUrl = `${API_BASE}/companies/${encodeURIComponent(sym)}/risk`;
     const cachedHit = !forceRefresh ? peekCachedJson<RiskData>(riskUrl) : null;
 
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort();
-    }
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
-
     if (!cachedHit) {
+      if (!forceRefresh) setData(null);
       setLoading(true);
     } else {
+      setData(cachedHit);
       setLoading(false);
     }
     setError(null);
 
+    let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
     try {
-      const resData = cachedHit ?? (await cachedFetchJson<RiskData>(riskUrl, {
-        forceRefresh,
-        timeoutMs: 20000,
-      }));
-      if (abortControllerRef.current !== controller) return;
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timeoutHandle = setTimeout(() => {
+          reject(new Error('Risk intelligence request timed out after 20s. Click Retry to reconnect.'));
+        }, 20000);
+      });
+
+      const resData = cachedHit
+        ? cachedHit
+        : ((await Promise.race([
+            cachedFetchJson<RiskData>(riskUrl, {
+              forceRefresh,
+              timeoutMs: 20000,
+            }),
+            timeoutPromise,
+          ])) as RiskData);
+
+      if (requestSeqRef.current !== reqId) return;
       setData(resData);
     } catch (err: any) {
-      if (abortControllerRef.current === controller) {
-        setError(err.message || 'Failed to fetch risk intelligence analysis');
+      if (requestSeqRef.current === reqId) {
+        setError(err?.message || 'Failed to fetch risk intelligence analysis');
       }
     } finally {
-      if (abortControllerRef.current === controller) {
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+      if (requestSeqRef.current === reqId) {
         setLoading(false);
       }
     }
@@ -148,7 +159,7 @@ export const RiskIntelligenceView: React.FC<RiskIntelligenceViewProps> = ({
     loadRiskData();
 
     return () => {
-      abortControllerRef.current?.abort();
+      requestSeqRef.current += 1;
     };
   }, [sym]);
 
@@ -198,11 +209,11 @@ export const RiskIntelligenceView: React.FC<RiskIntelligenceViewProps> = ({
   }
 
   if (error && !data) {
-    const isCold = error.toLowerCase().includes('failed to fetch') || error.toLowerCase().includes('network');
+    const isCold = error.toLowerCase().includes('failed to fetch') || error.toLowerCase().includes('network') || error.toLowerCase().includes('timed out');
     return (
       <div className="bg-navy-900 border border-navy-800 rounded-xl p-8 text-center shadow-lg">
         <div className={`h-12 w-12 rounded-full ${isCold ? 'bg-amber-500/10 text-amber-400' : 'bg-rose-500/10 text-rose-400'} flex items-center justify-center mx-auto mb-3`}>
-          {isCold ? <RefreshCw className="h-6 w-6 animate-spin" /> : <AlertTriangle className="h-6 w-6" />}
+          {isCold ? <AlertTriangle className="h-6 w-6" /> : <AlertTriangle className="h-6 w-6" />}
         </div>
         <h3 className="text-base font-semibold text-white">
           {isCold ? 'Connecting to Risk Engine...' : 'Risk Analysis Unavailable'}

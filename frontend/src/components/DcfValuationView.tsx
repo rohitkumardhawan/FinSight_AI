@@ -414,7 +414,7 @@ export const DcfValuationView: React.FC<DcfValuationViewProps> = ({
           </div>
 
           {/* Quick Metrics Strip */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 pt-5">
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-4 pt-5">
             <div>
               <span className="text-[10px] uppercase font-semibold text-slate-400">
                 {isBankModel ? 'Book Equity Base' : 'Enterprise Value'}
@@ -440,6 +440,16 @@ export const DcfValuationView: React.FC<DcfValuationViewProps> = ({
               </div>
             </div>
             <div>
+              <span className="text-[10px] uppercase font-semibold text-slate-400">Diluted Shares Out.</span>
+              <div className="text-sm font-bold text-slate-200 mt-0.5 tabular-nums">
+                {data.shares_outstanding > 0
+                  ? data.currency === 'INR'
+                    ? `${(data.shares_outstanding / 1e7).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} Cr`
+                    : `${(data.shares_outstanding / 1e6).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} M`
+                  : '—'}
+              </div>
+            </div>
+            <div>
               <span className="text-[10px] uppercase font-semibold text-slate-400">
                 {isBankModel ? 'Base Excess Return' : `Base FCF (${data.fcf_estimated ? 'Est.' : 'Actual'})`}
               </span>
@@ -448,6 +458,25 @@ export const DcfValuationView: React.FC<DcfValuationViewProps> = ({
               </div>
             </div>
           </div>
+
+          {data.shares_outstanding > 0 && (
+            <div className="mt-4 pt-3 border-t border-navy-800/60 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-400">
+              <span>
+                Equity Bridge Check:{' '}
+                <strong className="text-slate-200">{formatFinancialValue(data.equity_value, data.currency)}</strong>
+                {' ÷ '}
+                <strong className="text-slate-200">
+                  {data.currency === 'INR'
+                    ? `${(data.shares_outstanding / 1e7).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} Cr`
+                    : `${(data.shares_outstanding / 1e6).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} M`}
+                </strong>
+                {' = '}
+                <strong className="text-gold-400">
+                  {formatPerShare(data.equity_value / data.shares_outstanding, data.currency)}
+                </strong>
+              </span>
+            </div>
+          )}
         </div>
 
         {/* 3. Valuation Parameter Sliders Card */}

@@ -1510,7 +1510,37 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
     const ov = data?.overview_verdict;
     const verdict = ov?.verdict || data?.verdict;
     const score = ov?.score ?? data?.score;
-    if (!verdict || score == null) return null;
+    if (!verdict || score == null) {
+      return (
+        <div className="bg-[#11141B] border border-white/[0.08] rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-xs text-slate-300">
+            <Award className="h-4 w-4 text-sky-400" />
+            <span>Quantitative Verdict & Ownership scoring is available on the full workspace.</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => fetchAnalysis(true)}
+              disabled={refreshing}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] text-slate-200 border border-white/[0.08] text-xs font-medium transition-all"
+            >
+              <RefreshCw className={`h-3 w-3 ${refreshing ? 'animate-spin' : ''}`} />
+              <span>Retry</span>
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                router.push(`/company/${encodeURIComponent(symbol || symbolOrId)}?tab=recommendation`)
+              }
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-sky-500/10 hover:bg-sky-500/20 text-sky-400 border border-sky-500/30 text-xs font-semibold transition-all"
+            >
+              <span>View Full Verdict & Ownership</span>
+              <ChevronRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      );
+    }
 
     const badgeStyles = getRatingBadgeStyles(verdict);
     const dcfIv = ov?.dcf_intrinsic_value;

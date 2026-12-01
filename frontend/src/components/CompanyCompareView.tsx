@@ -82,9 +82,10 @@ export const CompanyCompareView: React.FC<CompanyCompareViewProps> = ({
     }
     
     // Fetch analysis and DCF in parallel through shared client cache
+    // Longer budget on analysis supports automatic first-time NSE sync from master catalog
     const [analysisRes, dcfRes] = await Promise.allSettled([
-      cachedFetchJson<any>(`${API_BASE}/companies/${encodeURIComponent(cleanSym)}/analysis`, { timeoutMs: 25000 }),
-      cachedFetchJson<any>(`${API_BASE}/companies/${encodeURIComponent(cleanSym)}/dcf`, { timeoutMs: 20000 })
+      cachedFetchJson<any>(`${API_BASE}/companies/${encodeURIComponent(cleanSym)}/analysis`, { timeoutMs: 40000 }),
+      cachedFetchJson<any>(`${API_BASE}/companies/${encodeURIComponent(cleanSym)}/dcf`, { timeoutMs: 25000 })
     ]);
 
     const analysis: any = analysisRes.status === 'fulfilled' ? analysisRes.value : {};

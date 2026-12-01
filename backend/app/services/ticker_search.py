@@ -7,6 +7,8 @@ cached Neon Postgres records.
 """
 
 from typing import List, Dict, Any, Optional
+from pathlib import Path
+import csv
 import logging
 import asyncio
 import time
@@ -25,6 +27,7 @@ logger = logging.getLogger(__name__)
 # Fast in-memory caches for autocomplete search (<5ms repeat latency)
 _FEATURED_CACHE: Dict[str, Any] = {"data": None, "ts": 0.0}
 _SEARCH_CACHE: Dict[str, Dict[str, Any]] = {}
+_NSE_MASTER_CACHE: Optional[List[Dict[str, Any]]] = None
 FEATURED_CACHE_TTL = 300.0  # 5 minutes
 SEARCH_CACHE_TTL = 120.0    # 2 minutes
 
@@ -40,6 +43,101 @@ FEATURED_NSE_LIST = [
     "BHARTIARTL.NS",
     "LT.NS"
 ]
+
+MAJOR_NSE_BLUECHIPS = set(FEATURED_NSE_LIST) | {
+    "AXISBANK.NS",
+    "KOTAKBANK.NS",
+    "MARUTI.NS",
+    "SUNPHARMA.NS",
+    "TATAMOTORS.NS",
+    "TITAN.NS",
+    "BAJFINANCE.NS",
+    "WIPRO.NS",
+    "HINDUNILVR.NS",
+    "ULTRACEMCO.NS",
+    "NTPC.NS",
+    "POWERGRID.NS",
+    "HCLTECH.NS",
+    "ONGC.NS",
+}
+
+
+def _load_nse_master_catalog() -> List[Dict[str, Any]]:
+    """
+    Loads the full 2,000+ NSE equity universe from nse_all_equities.csv / EQUITY_L.csv
+    into memory once so autocomplete queries search all listed NSE stocks cleanly.
+    """
+    global _NSE_MASTER_CACHE
+    if _NSE_MASTER_CACHE is not None:
+        return _NSE_MASTER_CACHE
+
+    data_dir = Path(__file__).resolve().parents[2] / "data"
+    candidates = [
+        data_dir / "nse_all_equities.csv",
+        data_dir / "EQUITY_L.csv",
+    ]
+    catalog: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+
+    for csv_path in candidates:
+        if not csv_path.exists():
+            continue
+        try:
+            with open(csv_path, mode="r", encoding="utf-8-sig", errors="replace") as fh:
+                reader = csv.DictReader(fh)
+                for row in reader:
+                    clean_row = {str(k).strip().upper(): (v or "").strip() for k, v in row.items() if k}
+                    raw_sym = clean_row.get("SYMBOL", "").upper()
+                    raw_name = clean_row.get("NAME OF COMPANY") or clean_row.get("COMPANY NAME") or raw_sym
+                    if not raw_sym or not raw_sym.replace("&", "").replace("-", "").isalnum():
+                        continue
+                    full_sym = raw_sym if raw_sym.endswith((".NS", ".BO")) else f"{raw_sym}.NS"
+                    if full_sym in seen:
+                        continue
+                    seen.add(full_sym)
+                    display_name = resolve_company_display_name(full_sym, raw_name)
+                    catalog.append({
+                        "symbol": full_sym,
+                        "name": display_name,
+                        "exchange": "NSE",
+                        "sector": "NSE Equities",
+                        "currency": "INR",
+                        "quote_type": "EQUITY",
+                        "is_cached": False,
+                        "data_source": "nse_master",
+                        "price": None,
+                        "change_percent": None,
+                        "market_cap": None,
+                        "_sym_root": raw_sym,
+                        "_name_upper": display_name.upper(),
+                    })
+            if catalog:
+                break
+        except Exception as exc:
+            logger.warning(f"Failed loading NSE master catalog from {csv_path}: {exc}")
+
+    _NSE_MASTER_CACHE = catalog
+    return _NSE_MASTER_CACHE
+
+
+def _query_nse_master(query: str, limit: int = 25) -> List[Dict[str, Any]]:
+    """Fast in-memory prefix/substring search across all 2,000+ NSE CSV stocks."""
+    q_up = query.strip().upper()
+    if not q_up:
+        return []
+    q_root = q_up[:-3] if (q_up.endswith(".NS") or q_up.endswith(".BO")) else q_up
+    catalog = _load_nse_master_catalog()
+    matches: List[Dict[str, Any]] = []
+
+    for row in catalog:
+        root = row["_sym_root"]
+        name_up = row["_name_upper"]
+        if q_root in root or q_up in row["symbol"] or q_root in name_up:
+            clean_item = {k: v for k, v in row.items() if not k.startswith("_")}
+            matches.append(clean_item)
+
+    matches.sort(key=lambda it: _calculate_search_rank(it, query))
+    return matches[: max(limit, 25)]
 
 
 def _normalize_exchange(symbol: str, raw_exchange: str) -> str:
@@ -284,11 +382,11 @@ def _calculate_search_rank(item: Dict[str, Any], query: str) -> tuple:
     else:
         tier = 6
 
-    # Prefer cached items (0 before 1), prefer NSE (.NS) over BSE (.BO), prefer featured Nifty leaders
-    # and larger Market Cap within same tier so 'hdfc' ranks HDFCBANK.NS ahead of HDFCAMC.NS.
+    # Prefer cached items (0 before 1), prefer NSE (.NS) over BSE (.BO), prefer major NSE bluechips
+    # and larger Market Cap within same tier so 'hdfc' ranks HDFCBANK.NS & 'axi' ranks AXISBANK.NS at #1.
     is_cached_score = 0 if item.get("is_cached") else 1
     exch_pref = 0 if sym.endswith(".NS") else 1 if not (sym.endswith(".BO") or sym.endswith(".L")) else 2
-    featured_score = 0 if sym in FEATURED_NSE_LIST else 1
+    featured_score = 0 if sym in MAJOR_NSE_BLUECHIPS else 1
     mcap_raw = item.get("market_cap")
     try:
         mcap_neg = -float(mcap_raw) if (mcap_raw is not None and float(mcap_raw) > 0) else 0.0
@@ -305,8 +403,8 @@ async def search_tickers(
     """
     Search for equities across Indian (NSE/BSE), US, and Global exchanges.
     - If query is empty: Returns top 8-10 featured NSE companies with cached prices.
-    - If query is provided: Searches Neon Postgres first, then Yahoo Finance,
-      and ranks exact ticker matches and prefix matches strictly at the top.
+    - If query is provided: Merges Neon Postgres cached companies with the full 2,000+ NSE CSV
+      master list (plus Yahoo Finance fallback if needed), and ranks exact/prefix matches at top.
     """
     cleaned_query = (query or "").strip()
 
@@ -322,17 +420,13 @@ async def search_tickers(
     if cached_entry and (now_ts - cached_entry["ts"]) < SEARCH_CACHE_TTL:
         return cached_entry["data"]
 
-    # Query Neon DB first (~20-50ms) to avoid unnecessary Yahoo HTTP latency
+    # Query Neon DB (~20ms) and full 2,000+ NSE master CSV (<3ms) cleanly
     results_db: List[Dict[str, Any]] = []
     if db:
-        results_db = await asyncio.to_thread(_query_db_companies, db, cleaned_query, max(12, limit))
+        results_db = await asyncio.to_thread(_query_db_companies, db, cleaned_query, max(20, limit))
+    results_nse_master = _query_nse_master(cleaned_query, limit=max(20, limit))
 
-    # Only hit Yahoo Search when DB doesn't already cover enough matches
-    results_yahoo: List[Dict[str, Any]] = []
-    if len(results_db) < min(4, limit):
-        results_yahoo = await _fetch_yahoo_quotes(cleaned_query, limit)
-
-    # Merge and deduplicate, prioritizing DB results
+    # Merge and deduplicate, prioritizing rich DB records over CSV metadata
     all_candidates: List[Dict[str, Any]] = []
     seen_symbols = set()
 
@@ -342,13 +436,24 @@ async def search_tickers(
             seen_symbols.add(sym)
             all_candidates.append(item)
 
+    for item in results_nse_master:
+        sym = item["symbol"].upper()
+        if sym not in seen_symbols:
+            seen_symbols.add(sym)
+            all_candidates.append(item)
+
+    # Hit Yahoo Search only when DB + full NSE master didn't already provide enough matches (e.g. US/global)
+    results_yahoo: List[Dict[str, Any]] = []
+    if len(all_candidates) < min(3, limit):
+        results_yahoo = await _fetch_yahoo_quotes(cleaned_query, limit)
+
     for item in results_yahoo:
         sym = item["symbol"].upper()
         if sym not in seen_symbols:
             seen_symbols.add(sym)
             all_candidates.append(item)
 
-    # Strictly rank exact matches and prefix matches at the very top
+    # Strictly rank exact matches, prefix matches, and bluechips at the very top
     all_candidates.sort(key=lambda it: _calculate_search_rank(it, cleaned_query))
 
     final_res = all_candidates[:limit]

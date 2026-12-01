@@ -182,10 +182,10 @@ export const TickerAutocomplete: React.FC<TickerAutocompleteProps> = ({
     return scored.slice(0, 8).map((item) => item.company);
   }, [query, cachedCompanies]);
 
-  // Debounced (200ms) server fallback
+  // Debounced (150ms) server fallback against full NSE master universe + Neon DB
   useEffect(() => {
     const cleanQ = query.trim();
-    if (!cleanQ || cleanQ.length < 2) {
+    if (!cleanQ) {
       setServerResults([]);
       setIsLoadingServer(false);
       return;
@@ -198,7 +198,7 @@ export const TickerAutocomplete: React.FC<TickerAutocompleteProps> = ({
     debounceTimerRef.current = setTimeout(async () => {
       setIsLoadingServer(true);
       try {
-        const res = await fetch(`${API_BASE}/companies/search?q=${encodeURIComponent(cleanQ)}&limit=8`);
+        const res = await fetch(`${API_BASE}/companies/search?q=${encodeURIComponent(cleanQ)}&limit=12`);
         if (res.ok) {
           const data = await res.json();
           if (Array.isArray(data)) {
@@ -211,7 +211,7 @@ export const TickerAutocomplete: React.FC<TickerAutocompleteProps> = ({
               price: c.price,
               change_percent: c.change_percent,
               market_cap: c.market_cap,
-              is_cached: c.is_cached ?? true,
+              is_cached: c.is_cached ?? false,
             }));
             setServerResults(mapped);
 
@@ -232,7 +232,7 @@ export const TickerAutocomplete: React.FC<TickerAutocompleteProps> = ({
       } finally {
         setIsLoadingServer(false);
       }
-    }, 200);
+    }, 150);
 
     return () => {
       if (debounceTimerRef.current) {
@@ -241,17 +241,53 @@ export const TickerAutocomplete: React.FC<TickerAutocompleteProps> = ({
     };
   }, [query]);
 
-  // Combined suggestions (Local immediate matches + Server results)
+  // Combined suggestions cleanly ranked so server NSE prefix hits (e.g. AXISBANK.NS for "axi")
+  // outrank weaker substring matches from the compact local cache.
   const suggestions = useMemo(() => {
+    const cleanQ = query.trim().toLowerCase();
+    if (!cleanQ) {
+      return localMatches.slice(0, 8);
+    }
+    const cleanRoot = cleanQ.replace(/\.(ns|bo)$/i, '');
     const map = new Map<string, CompanyAutocompleteItem>();
-    localMatches.forEach((c) => map.set(c.symbol, c));
-    serverResults.forEach((c) => {
+    serverResults.forEach((c) => map.set(c.symbol, c));
+    localMatches.forEach((c) => {
       if (!map.has(c.symbol)) {
         map.set(c.symbol, c);
       }
     });
-    return Array.from(map.values()).slice(0, 8);
-  }, [localMatches, serverResults]);
+
+    const rankItem = (c: CompanyAutocompleteItem): [number, number, number] => {
+      const sym = (c.symbol || '').toLowerCase();
+      const root = sym.replace(/\.(ns|bo)$/i, '');
+      const name = (c.name || '').toLowerCase();
+      let tier = 6;
+      if (sym === cleanQ || root === cleanRoot) tier = 0;
+      else if (root.startsWith(cleanRoot)) tier = 1;
+      else if (name === cleanQ || name.startsWith(cleanRoot)) tier = 2;
+      else if (root.includes(cleanRoot)) tier = 3;
+      else if (name.includes(cleanRoot)) tier = 4;
+      return [tier, c.is_cached ? 0 : 1, sym.length];
+    };
+
+    const serverOrder = new Map<string, number>();
+    serverResults.forEach((c, idx) => serverOrder.set(c.symbol, idx));
+
+    return Array.from(map.values())
+      .sort((a, b) => {
+        const ra = rankItem(a);
+        const rb = rankItem(b);
+        if (ra[0] !== rb[0]) return ra[0] - rb[0];
+        const sa = serverOrder.get(a.symbol);
+        const sb = serverOrder.get(b.symbol);
+        if (sa !== undefined && sb !== undefined && sa !== sb) return sa - sb;
+        if (sa !== undefined && sb === undefined) return -1;
+        if (sb !== undefined && sa === undefined) return 1;
+        if (ra[1] !== rb[1]) return ra[1] - rb[1];
+        return ra[2] - rb[2];
+      })
+      .slice(0, 10);
+  }, [query, localMatches, serverResults]);
 
   // Reset highlighted index when suggestions change
   useEffect(() => {

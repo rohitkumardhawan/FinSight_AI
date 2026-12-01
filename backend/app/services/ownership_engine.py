@@ -7,8 +7,9 @@ Includes 12-hour bounded in-memory caching, strict NaN/Inf sanitization, and
 universal FX -> INR ₹ Cr conversion.
 """
 
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Callable, Tuple
 from datetime import datetime, timezone
+import concurrent.futures
 import logging
 import math
 import time
@@ -25,7 +26,73 @@ logger = logging.getLogger(__name__)
 # Bounded 12-hour in-memory cache to protect Render 512 MB RAM tier
 _OWNERSHIP_CACHE: Dict[str, tuple[Dict[str, Any], float]] = {}
 OWNERSHIP_CACHE_TTL = 12 * 3600.0  # 12 hours
+PARTIAL_OWNERSHIP_CACHE_TTL = 60.0  # Short cache if Yahoo timed out
+OWNERSHIP_YF_TIMEOUT = 10.0  # Hard 10s total budget across yfinance ownership/insider calls
 MAX_CACHE_ENTRIES = 120
+
+
+def _run_with_timeout(fn: Callable[[], Any], timeout_sec: float) -> Tuple[Any, bool]:
+    """
+    Runs a blocking callable with a strict wall-clock timeout without waiting
+    for hung threads during executor teardown. Returns (result, timed_out).
+    """
+    budget = max(0.05, float(timeout_sec))
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    future = executor.submit(fn)
+    try:
+        done, _ = concurrent.futures.wait([future], timeout=budget)
+        if future in done:
+            try:
+                return future.result(), False
+            except Exception as exc:
+                logger.debug(f"Timeout-bounded call raised exception: {exc}")
+                return None, False
+        future.cancel()
+        return None, True
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
+def _fetch_yf_tables_with_timeout(clean_sym: str, timeout_sec: float) -> Tuple[Dict[str, Any], bool]:
+    """
+    Fetches all yfinance holder, insider, and recommendation tables in parallel
+    within a single shared wall-clock budget. Any timed-out table returns None.
+    """
+    attr_names = (
+        "major_holders",
+        "institutional_holders",
+        "mutualfund_holders",
+        "insider_transactions",
+        "insider_purchases",
+        "recommendations",
+    )
+    results: Dict[str, Any] = {name: None for name in attr_names}
+    budget = max(0.1, float(timeout_sec))
+
+    def _pull_attr(attr: str) -> Any:
+        t = yf.Ticker(clean_sym)
+        return getattr(t, attr, None)
+
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=len(attr_names))
+    futures = {attr: executor.submit(_pull_attr, attr) for attr in attr_names}
+    timed_out = False
+    try:
+        done, not_done = concurrent.futures.wait(list(futures.values()), timeout=budget)
+        for attr, fut in futures.items():
+            if fut in done:
+                try:
+                    results[attr] = fut.result()
+                except Exception as exc:
+                    logger.debug(f"yfinance {attr} warning for {clean_sym}: {exc}")
+            else:
+                fut.cancel()
+        if not_done:
+            timed_out = True
+            logger.warning(f"yfinance ownership tables timed out after {budget:.1f}s for {clean_sym}; returning partial data")
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+    return results, timed_out
 
 
 def _safe_float(val: Any) -> Optional[float]:
@@ -153,8 +220,12 @@ def get_company_ownership(
 
     if not force_refresh and clean_sym in _OWNERSHIP_CACHE:
         cached_payload, cached_ts = _OWNERSHIP_CACHE[clean_sym]
-        if (now_mono - cached_ts) < OWNERSHIP_CACHE_TTL:
+        ttl = PARTIAL_OWNERSHIP_CACHE_TTL if cached_payload.get("partial_data") else OWNERSHIP_CACHE_TTL
+        if (now_mono - cached_ts) < ttl:
             return cached_payload
+
+    yf_deadline = time.monotonic() + OWNERSHIP_YF_TIMEOUT
+    any_timed_out = False
 
     company_name = clean_sym
     db_currency = "INR" if clean_sym.endswith((".NS", ".BO")) else "USD"
@@ -181,13 +252,17 @@ def get_company_ownership(
         quote_meta = (company.metadata_json or {}).get("quote", {})
         db_price = _safe_float(quote_meta.get("current_price") or quote_meta.get("regularMarketPrice"))
 
-    ticker = yf.Ticker(clean_sym)
-
     info: Dict[str, Any] = {}
-    try:
-        info = ticker.info or {}
-    except Exception as exc:
-        logger.debug(f"yfinance info fetch warning for ownership ({clean_sym}): {exc}")
+    info_budget = min(4.0, max(0.05, yf_deadline - time.monotonic()))
+    raw_info, info_timed_out = _run_with_timeout(
+        lambda: yf.Ticker(clean_sym).info or {},
+        info_budget,
+    )
+    if info_timed_out:
+        any_timed_out = True
+        logger.warning(f"yfinance ticker.info timed out after {info_budget:.1f}s for {clean_sym}")
+    elif isinstance(raw_info, dict):
+        info = raw_info
 
     if info:
         company_name = info.get("longName") or info.get("shortName") or company_name
@@ -201,12 +276,48 @@ def get_company_ownership(
         or db_price
     )
 
-    if company is None and not info.get("longName") and not info.get("shortName") and not info.get("quoteType") and current_price is None:
+    if (
+        company is None
+        and not info_timed_out
+        and not info.get("longName")
+        and not info.get("shortName")
+        and not info.get("quoteType")
+        and current_price is None
+    ):
         from app.services.auto_fetcher import TickerNotFoundError
         raise TickerNotFoundError(f"Ticker '{clean_sym}' not found on NSE/BSE/Global exchanges.")
 
-    fx_fin_to_trade = get_fx_rate(financial_currency, trading_currency) if financial_currency != trading_currency else 1.0
-    fx_usd_to_inr = get_fx_rate("USD", "INR") if trading_currency == "INR" else 1.0
+    # Fetch all yfinance holder / insider / consensus tables concurrently within remaining 10s budget
+    remaining_budget = yf_deadline - time.monotonic()
+    if remaining_budget > 0.05:
+        yf_tables, tables_timed_out = _fetch_yf_tables_with_timeout(clean_sym, remaining_budget)
+        if tables_timed_out:
+            any_timed_out = True
+    else:
+        yf_tables = {}
+        any_timed_out = True
+
+    fx_fin_to_trade = 1.0
+    if financial_currency != trading_currency:
+        fx_rem = yf_deadline - time.monotonic()
+        if fx_rem > 0.05:
+            fx_val, _ = _run_with_timeout(
+                lambda: get_fx_rate(financial_currency, trading_currency),
+                min(1.5, fx_rem),
+            )
+            fx_fin_to_trade = _safe_float(fx_val) or 1.0
+
+    fx_usd_to_inr = 1.0
+    if trading_currency == "INR":
+        fx_rem = yf_deadline - time.monotonic()
+        if fx_rem > 0.05:
+            fx_usd_val, _ = _run_with_timeout(
+                lambda: get_fx_rate("USD", "INR"),
+                min(1.5, fx_rem),
+            )
+            fx_usd_to_inr = _safe_float(fx_usd_val) or 85.0
+        else:
+            fx_usd_to_inr = 85.0
 
     # 1. Major Holders & Shareholding Breakdown
     insiders_pct = _normalize_pct(info.get("heldPercentInsiders"))
@@ -215,7 +326,7 @@ def get_company_ownership(
     institutions_count: Optional[int] = None
 
     try:
-        mh_df = getattr(ticker, "major_holders", None)
+        mh_df = yf_tables.get("major_holders")
         if mh_df is not None and not mh_df.empty:
             if "Value" in mh_df.columns:
                 if insiders_pct is None and "insidersPercentHeld" in mh_df.index:
@@ -262,20 +373,28 @@ def get_company_ownership(
 
     # Cloud IP fallback for Indian equities when Yahoo Finance returns missing or all-zero shareholding
     if (clean_sym.endswith((".NS", ".BO")) or trading_currency == "INR") and not has_sh_data:
-        try:
-            from app.services.historical_backfill import fetch_screener_shareholding
-            scr_sh = fetch_screener_shareholding(clean_sym)
-            if scr_sh and scr_sh.get("has_data"):
-                insiders_val = scr_sh["promoters_insiders_pct"]
-                institutions_val = scr_sh["institutions_pct"]
-                public_retail_val = scr_sh["public_retail_pct"]
-                fii_pct = scr_sh.get("fii_pct")
-                dii_pct = scr_sh.get("dii_pct")
-                sh_as_of = scr_sh.get("as_of")
-                sh_source = scr_sh.get("source")
-                has_sh_data = True
-        except Exception as scr_sh_err:
-            logger.debug(f"Screener SHP fallback warning for {clean_sym}: {scr_sh_err}")
+        shp_rem = yf_deadline - time.monotonic()
+        if shp_rem > 0.05:
+            try:
+                from app.services.historical_backfill import fetch_screener_shareholding
+                shp_budget = min(3.5, shp_rem)
+                scr_sh, shp_timed_out = _run_with_timeout(
+                    lambda: fetch_screener_shareholding(clean_sym),
+                    shp_budget,
+                )
+                if shp_timed_out:
+                    any_timed_out = True
+                if scr_sh and scr_sh.get("has_data"):
+                    insiders_val = scr_sh["promoters_insiders_pct"]
+                    institutions_val = scr_sh["institutions_pct"]
+                    public_retail_val = scr_sh["public_retail_pct"]
+                    fii_pct = scr_sh.get("fii_pct")
+                    dii_pct = scr_sh.get("dii_pct")
+                    sh_as_of = scr_sh.get("as_of")
+                    sh_source = scr_sh.get("source")
+                    has_sh_data = True
+            except Exception as scr_sh_err:
+                logger.debug(f"Screener SHP fallback warning for {clean_sym}: {scr_sh_err}")
 
     shareholding_pattern = {
         "promoters_insiders_pct": insiders_val,
@@ -328,12 +447,12 @@ def get_company_ownership(
     inst_holders: List[Dict[str, Any]] = []
     mf_holders: List[Dict[str, Any]] = []
     try:
-        inst_holders = _parse_holders_df(getattr(ticker, "institutional_holders", None), "Institutional")
+        inst_holders = _parse_holders_df(yf_tables.get("institutional_holders"), "Institutional")
     except Exception as exc:
         logger.debug(f"institutional_holders parse error for {clean_sym}: {exc}")
 
     try:
-        mf_holders = _parse_holders_df(getattr(ticker, "mutualfund_holders", None), "Mutual Fund")
+        mf_holders = _parse_holders_df(yf_tables.get("mutualfund_holders"), "Mutual Fund")
     except Exception as exc:
         logger.debug(f"mutualfund_holders parse error for {clean_sym}: {exc}")
 
@@ -356,7 +475,7 @@ def get_company_ownership(
     sales_count = 0
 
     try:
-        it_df = getattr(ticker, "insider_transactions", None)
+        it_df = yf_tables.get("insider_transactions")
         if it_df is not None and not it_df.empty:
             for _, row in it_df.head(25).iterrows():
                 insider_name = _safe_str(row.get("Insider"), "Promoter / Insider")
@@ -399,7 +518,7 @@ def get_company_ownership(
 
     # Check 6-month insider_purchases summary table if transactions yielded 0 buys & 0 sales
     try:
-        ip_df = getattr(ticker, "insider_purchases", None)
+        ip_df = yf_tables.get("insider_purchases")
         if ip_df is not None and not ip_df.empty and purchases_count == 0 and sales_count == 0:
             col_label = ip_df.columns[0]
             for _, row in ip_df.iterrows():
@@ -435,7 +554,7 @@ def get_company_ownership(
     # 4. Wall Street / Analyst Consensus (shared with recommendation engine)
     rec_breakdown = {"strong_buy": 0, "buy": 0, "hold": 0, "sell": 0, "strong_sell": 0}
     try:
-        rec_df = getattr(ticker, "recommendations", None)
+        rec_df = yf_tables.get("recommendations")
         if rec_df is not None and not rec_df.empty:
             row0 = rec_df.iloc[0]
             rec_breakdown = {
@@ -469,7 +588,9 @@ def get_company_ownership(
     }
 
     data_note = None
-    if not insider_txs:
+    if any_timed_out:
+        data_note = "Some Yahoo Finance ownership/insider endpoints timed out after 10s; showing available partial data"
+    elif not insider_txs:
         data_note = "Recent exchange insider filings not available via Yahoo Finance for this ticker"
 
     unit_label = "₹ Cr" if trading_currency == "INR" else "$ M"
@@ -486,11 +607,12 @@ def get_company_ownership(
         "insider_transactions": insider_txs,
         "insider_summary": insider_summary,
         "analyst_consensus": analyst_consensus,
+        "partial_data": any_timed_out,
         "data_note": data_note,
         "cached_at": datetime.now(timezone.utc).isoformat(),
     })
 
     if len(_OWNERSHIP_CACHE) >= MAX_CACHE_ENTRIES:
         _OWNERSHIP_CACHE.clear()
-    _OWNERSHIP_CACHE[clean_sym] = (payload, now_mono)
+    _OWNERSHIP_CACHE[clean_sym] = (payload, time.monotonic())
     return payload

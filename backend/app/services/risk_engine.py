@@ -22,11 +22,25 @@ from google import genai
 from google.genai import types
 
 from app.core.config import settings
+from app.core.sanitizer import sanitize_floats
 from app.models.company import Company
 from app.models.dataset import FinancialPeriod
 from app.services.dcf_engine import calculate_dcf
 
 logger = logging.getLogger(__name__)
+
+
+def _finite_float(val: Any, default: Optional[float] = None) -> Optional[float]:
+    """Converts value to a finite float or returns default (never NaN or Inf)."""
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        f = float(val)
+        if math.isnan(f) or math.isinf(f):
+            return default
+        return f
+    except (ValueError, TypeError):
+        return default
 
 
 class LeverageLiquidityPillar(BaseModel):
@@ -120,10 +134,12 @@ def get_risk_tier(score: float) -> str:
 
 def format_mult(val: Any, suffix: str = "x") -> str:
     """Strict null-safe formatter for multiples preventing Nonex or N/Ax bugs."""
-    if val is None or val == "N/A" or str(val).strip().lower() in ("none", "null", "nan"):
+    if val is None or isinstance(val, bool) or val == "N/A" or str(val).strip().lower() in ("none", "null", "nan", "inf", "-inf"):
         return "N/A"
     try:
         f = float(val)
+        if math.isnan(f) or math.isinf(f):
+            return "N/A"
         return f"{f:.2f}{suffix}"
     except (ValueError, TypeError):
         return "N/A"
@@ -160,14 +176,14 @@ def calculate_risk_intelligence(
     # =========================================================
     # Pillar 1: Leverage & Liquidity
     # =========================================================
-    total_debt = float(latest_m.get("total_debt") or 0.0)
-    total_equity = float(latest_m.get("total_equity") or 0.0)
-    cash_equiv = float(latest_m.get("cash_and_equivalents") or 0.0)
+    total_debt = _finite_float(latest_m.get("total_debt"), 0.0) or 0.0
+    total_equity = _finite_float(latest_m.get("total_equity"), 0.0) or 0.0
+    cash_equiv = _finite_float(latest_m.get("cash_and_equivalents"), 0.0) or 0.0
     net_debt = total_debt - cash_equiv
-    curr_assets = float(latest_m.get("current_assets") or 0.0)
-    curr_liab = float(latest_m.get("current_liabilities") or 0.0)
-    ebit = float(latest_m.get("ebit") or latest_m.get("operating_income") or 0.0)
-    interest_exp = float(latest_m.get("interest_expense") or 0.0)
+    curr_assets = _finite_float(latest_m.get("current_assets"), 0.0) or 0.0
+    curr_liab = _finite_float(latest_m.get("current_liabilities"), 0.0) or 0.0
+    ebit = _finite_float(latest_m.get("ebit") or latest_m.get("operating_income"), 0.0) or 0.0
+    interest_exp = _finite_float(latest_m.get("interest_expense"), 0.0) or 0.0
 
     # Debt to Equity
     de_ratio = round(total_debt / total_equity, 2) if total_equity > 0 else None
@@ -243,14 +259,16 @@ def calculate_risk_intelligence(
     opm_history: List[float] = []
     for p in sorted_periods:
         m = p.metrics_json or {}
-        opm = m.get("opm_pct")
-        if opm is None and m.get("revenue") and m.get("operating_income") and m["revenue"] > 0:
-            opm = (m["operating_income"] / m["revenue"]) * 100.0
+        opm = _finite_float(m.get("opm_pct"))
+        rev_val = _finite_float(m.get("revenue"))
+        op_inc_val = _finite_float(m.get("operating_income"))
+        if opm is None and rev_val and op_inc_val is not None and rev_val > 0:
+            opm = (op_inc_val / rev_val) * 100.0
         if opm is not None:
-            opm_history.append(round(float(opm), 2))
+            opm_history.append(round(opm, 2))
 
     if len(opm_history) >= 2:
-        opm_std_dev = round(statistics.stdev(opm_history), 2)
+        opm_std_dev = _finite_float(round(statistics.stdev(opm_history), 2), 0.0) or 0.0
     elif len(opm_history) == 1:
         opm_std_dev = 0.0
     else:
@@ -269,23 +287,23 @@ def calculate_risk_intelligence(
         opm_score = 90.0
 
     # YoY revenue contraction
-    curr_rev = latest_m.get("revenue")
-    prev_rev = prev_m.get("revenue")
+    curr_rev = _finite_float(latest_m.get("revenue"))
+    prev_rev = _finite_float(prev_m.get("revenue"))
     revenue_growth_pct: Optional[float] = None
     rev_contracting = False
-    if curr_rev and prev_rev and prev_rev > 0:
-        revenue_growth_pct = round(((curr_rev - prev_rev) / prev_rev) * 100.0, 2)
-        if revenue_growth_pct < 0:
+    if curr_rev is not None and prev_rev is not None and prev_rev > 0:
+        revenue_growth_pct = _finite_float(round(((curr_rev - prev_rev) / prev_rev) * 100.0, 2))
+        if revenue_growth_pct is not None and revenue_growth_pct < 0:
             rev_contracting = True
 
     # YoY margin contraction
-    curr_opm = latest_m.get("opm_pct")
-    prev_opm = prev_m.get("opm_pct")
+    curr_opm = _finite_float(latest_m.get("opm_pct"))
+    prev_opm = _finite_float(prev_m.get("opm_pct"))
     opm_change_pp: Optional[float] = None
     margin_contracting = False
     if curr_opm is not None and prev_opm is not None:
-        opm_change_pp = round(curr_opm - prev_opm, 2)
-        if opm_change_pp < -0.5:
+        opm_change_pp = _finite_float(round(curr_opm - prev_opm, 2))
+        if opm_change_pp is not None and opm_change_pp < -0.5:
             margin_contracting = True
 
     # Adjust score with penalties
@@ -316,27 +334,27 @@ def calculate_risk_intelligence(
     # Pillar 3: Valuation Stretch
     # =========================================================
     # Current P/E (canonical: quote trailing_pe, then share_price / eps, then latest_m pe_ratio)
-    current_pe = quote.get("trailing_pe") or quote.get("trailingPE")
-    if not current_pe and latest_p:
-        lp_share = latest_m.get("share_price")
-        lp_eps = latest_m.get("eps")
-        if lp_share and lp_eps and float(lp_eps) > 0:
-            current_pe = round(float(lp_share) / float(lp_eps), 2)
-    if not current_pe and latest_m.get("pe_ratio"):
-        current_pe = latest_m.get("pe_ratio")
-    current_pe = round(float(current_pe), 2) if current_pe and float(current_pe) > 0 else None
+    current_pe = _finite_float(quote.get("trailing_pe") or quote.get("trailingPE"))
+    if (current_pe is None or current_pe <= 0) and latest_p:
+        lp_share = _finite_float(latest_m.get("share_price"))
+        lp_eps = _finite_float(latest_m.get("eps"))
+        if lp_share and lp_eps and lp_eps > 0:
+            current_pe = round(lp_share / lp_eps, 2)
+    if current_pe is None or current_pe <= 0:
+        current_pe = _finite_float(latest_m.get("pe_ratio"))
+    current_pe = round(current_pe, 2) if current_pe is not None and current_pe > 0 else None
 
     # Historical average P/E
     pe_history: List[float] = []
     for p in sorted_periods:
-        pe = (p.metrics_json or {}).get("pe_ratio")
-        if pe and float(pe) > 0:
-            pe_history.append(float(pe))
+        pe = _finite_float((p.metrics_json or {}).get("pe_ratio"))
+        if pe is not None and pe > 0:
+            pe_history.append(pe)
 
     if pe_history:
-        avg_pe = round(statistics.mean(pe_history), 2)
+        avg_pe = _finite_float(round(statistics.mean(pe_history), 2))
     elif current_pe:
-        avg_pe = round(current_pe * 0.9, 2)
+        avg_pe = _finite_float(round(current_pe * 0.9, 2))
     else:
         avg_pe = None
 
@@ -359,8 +377,8 @@ def calculate_risk_intelligence(
 
     # DCF valuation comparison
     dcf_res = calculate_dcf(company, periods)
-    dcf_intrinsic = dcf_res.intrinsic_value
-    current_price = dcf_res.current_price
+    dcf_intrinsic = _finite_float(dcf_res.intrinsic_value, 0.0) or 0.0
+    current_price = _finite_float(dcf_res.current_price, 0.0) or 0.0
 
     if current_price > 0 and current_price > dcf_intrinsic:
         dcf_downside_pct = round(((current_price - dcf_intrinsic) / current_price) * 100.0, 2)
@@ -463,14 +481,14 @@ def calculate_risk_intelligence(
         symbol=company.symbol or company.ticker or "UNKNOWN",
         company_name=company.company_name,
         currency=currency,
-        overall_score=overall_score,
+        overall_score=_finite_float(overall_score, 50.0) or 50.0,
         risk_level=overall_tier,
-        pillars={
+        pillars=sanitize_floats({
             "leverage_liquidity": pillar_leverage.model_dump(),
             "profitability_stability": pillar_stability.model_dump(),
             "valuation_stretch": pillar_valuation.model_dump(),
             "earnings_quality": pillar_quality.model_dump()
-        },
+        }),
         watchpoints=watchpoints,
         generated_at=datetime.now(timezone.utc).isoformat()
     )
@@ -523,7 +541,7 @@ def _generate_watchpoints(
                 fut = executor.submit(_call_risk_gemini)
                 resp = fut.result(timeout=2.5)
             finally:
-                executor.shutdown(wait=False)
+                executor.shutdown(wait=False, cancel_futures=True)
 
             if resp and resp.text:
                 lines = [ln.strip() for ln in (resp.text or "").split("\n") if "|" in ln]
