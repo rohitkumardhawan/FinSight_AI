@@ -115,6 +115,8 @@ async def execute_csv_import(
             db=db,
             overwrite_duplicates=overwrite_duplicates
         )
+        from app.api.endpoints.companies import invalidate_company_caches
+        invalidate_company_caches(company.symbol or company.ticker)
         return import_result
     except Exception as e:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Import failed: {str(e)}")

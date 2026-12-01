@@ -12,12 +12,14 @@ db_url = settings.get_sqlalchemy_database_url()
 # pool_pre_ping: Ensures connections are tested before checkout (vital when Neon suspends/resumes compute)
 # pool_recycle: Recycles connections before timeouts occur
 if db_url:
+    connect_args = {"connect_timeout": 6} if "postgresql" in db_url else {}
     engine = create_engine(
         db_url,
-        pool_size=5,
-        max_overflow=10,
+        pool_size=10,
+        max_overflow=15,
         pool_pre_ping=True,
         pool_recycle=300,
+        connect_args=connect_args,
         echo=False,
     )
     SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)

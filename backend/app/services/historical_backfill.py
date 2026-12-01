@@ -58,15 +58,15 @@ def fetch_screener_10y_periods(symbol: str) -> List[FinancialPeriodRecord]:
     ]
 
     html_text = ""
-    for url in urls:
-        try:
-            with httpx.Client(timeout=10.0, headers=HEADERS, follow_redirects=True) as client:
+    with httpx.Client(timeout=4.5, headers=HEADERS, follow_redirects=True) as client:
+        for url in urls:
+            try:
                 resp = client.get(url)
                 if resp.status_code == 200 and "profit-loss" in resp.text:
                     html_text = resp.text
                     break
-        except Exception as ex:
-            logger.debug(f"Screener fetch attempt for {url} encountered: {ex}")
+            except Exception as ex:
+                logger.debug(f"Screener fetch attempt for {url} encountered: {ex}")
 
     if not html_text:
         logger.warning(f"Could not retrieve Screener 10Y data for {clean_sym}")

@@ -16,6 +16,7 @@ import {
   FileSpreadsheet
 } from 'lucide-react';
 import { API_BASE } from '@/lib/api';
+import { cachedFetchJson, peekCachedJson } from '@/lib/dataCache';
 import { exportCompanyExcelModel } from '@/lib/exportExcel';
 import { 
   formatFinancialValue, 
@@ -90,39 +91,46 @@ export const DcfValuationView: React.FC<DcfValuationViewProps> = ({
 
   const sym = ticker || 'ASIANPAINT.NS';
 
-  // 1. Initial Load of Auto-seeded Defaults
+  // 1. Initial Load of Auto-seeded Defaults (with shared client cache)
   const loadDcfData = async (customPayload?: Record<string, any>) => {
+    const defaultDcfUrl = `${API_BASE}/companies/${encodeURIComponent(sym)}/dcf`;
+    const cachedHit = !customPayload ? peekCachedJson<DCFData>(defaultDcfUrl) : null;
+
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
     }
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
-    const timeoutId = setTimeout(() => {
-      controller.abort();
-    }, 20000);
-
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
     if (customPayload) {
       setCalculating(true);
-    } else {
+      timeoutId = setTimeout(() => controller.abort(), 20000);
+    } else if (!cachedHit) {
       setLoading(true);
     }
     setError(null);
 
     try {
-      const res = await fetch(`${API_BASE}/companies/${encodeURIComponent(sym)}/dcf`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(customPayload || {}),
-        signal: controller.signal,
-      });
+      let resData: DCFData;
+      if (!customPayload) {
+        resData = cachedHit ?? (await cachedFetchJson<DCFData>(defaultDcfUrl, { timeoutMs: 20000 }));
+      } else {
+        const res = await fetch(defaultDcfUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(customPayload),
+          signal: controller.signal,
+        });
 
-      if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        throw new Error(errJson.detail || `Server error: ${res.statusText}`);
+        if (!res.ok) {
+          const errJson = await res.json().catch(() => ({}));
+          throw new Error(errJson.detail || `Server error: ${res.statusText}`);
+        }
+
+        resData = await res.json();
       }
-
-      const resData: DCFData = await res.json();
+      if (abortControllerRef.current !== controller) return;
       setData(resData);
 
       // Sync slider states from response
@@ -152,7 +160,7 @@ export const DcfValuationView: React.FC<DcfValuationViewProps> = ({
       }
       setError(err.message || 'Failed to calculate DCF model');
     } finally {
-      clearTimeout(timeoutId);
+      if (timeoutId) clearTimeout(timeoutId);
       if (abortControllerRef.current === controller) {
         setLoading(false);
         setCalculating(false);

@@ -10,6 +10,7 @@ pgvector chunks for Gemini RAG.
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timezone
 import logging
+import threading
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, status, Query, Request
 from sqlalchemy.orm import Session
 from sqlalchemy import select, desc, or_, func
@@ -27,6 +28,7 @@ from app.schemas.dataset import (
 from app.services.csv_parser import parse_financial_csv
 from app.services.insights_engine import generate_auto_insights
 from app.services.rag_service import index_company_chunks, ask_company_question
+from app.api.endpoints.companies import invalidate_company_caches, _bg_index_rag_chunks
 
 logger = logging.getLogger(__name__)
 
@@ -210,11 +212,9 @@ async def upload_financial_csv(
     db.commit()
     db.refresh(uploaded_ds)
 
-    # 6. Index RAG chunks in pgvector
-    try:
-        index_company_chunks(db, company.id, parsed)
-    except Exception as ex:
-        logger.error(f"Failed to index RAG chunks for company {company.id}: {ex}")
+    # Invalidate backend caches and index RAG chunks asynchronously
+    invalidate_company_caches(company.symbol or company.ticker)
+    threading.Thread(target=_bg_index_rag_chunks, args=(company.id, parsed), daemon=True).start()
 
     return {
         "success": True,

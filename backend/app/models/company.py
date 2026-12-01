@@ -28,24 +28,24 @@ class Company(Base):
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
     )
 
-    # Relationships with cascade delete
+    # Relationships with cascade delete (lazy="select" avoids pulling heavy periods/rag_chunks on list/peer/search queries)
     financial_statements: Mapped[List["FinancialStatement"]] = relationship(
-        "FinancialStatement", back_populates="company", cascade="all, delete-orphan", lazy="selectin"
+        "FinancialStatement", back_populates="company", cascade="all, delete-orphan", lazy="select"
     )
     financial_ratios: Mapped[List["FinancialRatio"]] = relationship(
-        "FinancialRatio", back_populates="company", cascade="all, delete-orphan", lazy="selectin"
+        "FinancialRatio", back_populates="company", cascade="all, delete-orphan", lazy="select"
     )
     research_records: Mapped[List["ResearchRecord"]] = relationship(
-        "ResearchRecord", back_populates="company", cascade="all, delete-orphan", lazy="selectin"
+        "ResearchRecord", back_populates="company", cascade="all, delete-orphan", lazy="select"
     )
     uploaded_documents: Mapped[List["UploadedDocument"]] = relationship(
-        "UploadedDocument", back_populates="company", cascade="all, delete-orphan", lazy="selectin"
+        "UploadedDocument", back_populates="company", cascade="all, delete-orphan", lazy="select"
     )
     periods: Mapped[List["FinancialPeriod"]] = relationship(
-        "FinancialPeriod", back_populates="company", cascade="all, delete-orphan", lazy="selectin"
+        "FinancialPeriod", back_populates="company", cascade="all, delete-orphan", lazy="select"
     )
     rag_chunks: Mapped[List["RagChunk"]] = relationship(
-        "RagChunk", back_populates="company", cascade="all, delete-orphan", lazy="selectin"
+        "RagChunk", back_populates="company", cascade="all, delete-orphan", lazy="select"
     )
 
     def __repr__(self) -> str:

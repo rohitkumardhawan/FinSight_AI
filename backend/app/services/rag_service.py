@@ -727,7 +727,7 @@ async def ask_company_question(
         f"ANALYST RESPONSE:"
     )
 
-    CANDIDATE_MODELS = ["gemini-3.5-flash", "gemini-3.6-flash"]
+    CANDIDATE_MODELS = ["gemini-3.8-flash"]
     answer_text = ""
     active_model = "deterministic-research-analyst"
     ai_mode = "fallback"

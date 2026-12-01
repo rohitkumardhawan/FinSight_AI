@@ -33,6 +33,7 @@ import { ChartRevenue } from '@/components/ChartRevenue';
 import { ChartProfitability } from '@/components/ChartProfitability';
 import { PeriodFilterBar, EmptyPeriodSelectionFallback, ALL_YEARS, extractYear, isAnnualPeriod } from '@/components/PeriodFilterBar';
 import { API_BASE } from '@/lib/api';
+import { cachedFetchJson, peekCachedJson, invalidateCompanyCache } from '@/lib/dataCache';
 import {
   formatFinancialValue,
   formatAccountingValue,
@@ -76,8 +77,9 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
   const router = useRouter();
   const searchParams = useSearchParams();
   const activeSection = currentTab || searchParams?.get('tab') || 'overview';
-  const [data, setData] = useState<any>(initialData || null);
-  const [loading, setLoading] = useState<boolean>(!initialData);
+  const analysisCacheUrl = `${API_BASE}/companies/${encodeURIComponent(symbolOrId)}/analysis`;
+  const [data, setData] = useState<any>(() => initialData || peekCachedJson<any>(analysisCacheUrl));
+  const [loading, setLoading] = useState<boolean>(() => !(initialData || peekCachedJson<any>(analysisCacheUrl)));
   const [isSlowLoading, setIsSlowLoading] = useState<boolean>(false);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
@@ -169,20 +171,25 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
     return quarterlyPeriods;
   }, [annualPeriods, quarterlyPeriods, marginPeriodFilter, marginSelectedYears]);
 
-  // 1. Fetch analysis data from backend
+  // 1. Fetch analysis data from backend (with shared client cache)
   const fetchAnalysis = async (forceRefresh: boolean = false) => {
-    if (forceRefresh) setRefreshing(true);
-    else setLoading(true);
+    const baseUrl = `${API_BASE}/companies/${encodeURIComponent(symbolOrId)}/analysis`;
+    const cachedHit = !forceRefresh ? peekCachedJson<any>(baseUrl) : null;
+
+    if (forceRefresh) {
+      setRefreshing(true);
+      invalidateCompanyCache(symbolOrId);
+    } else if (!cachedHit) {
+      setLoading(true);
+    }
     setError(null);
 
     try {
-      const url = `${API_BASE}/companies/${encodeURIComponent(symbolOrId)}/analysis?refresh=${forceRefresh}`;
-      const res = await fetch(url);
-      if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        throw new Error(errJson.detail || `Server returned ${res.status}`);
-      }
-      const json = await res.json();
+      const fetchUrl = forceRefresh ? `${baseUrl}?refresh=true` : baseUrl;
+      const json = cachedHit ?? (await cachedFetchJson<any>(fetchUrl, {
+        forceRefresh,
+        timeoutMs: 25000,
+      }));
       setData(json);
 
       const rawPeriods: any[] = json.periods || [];
@@ -244,17 +251,22 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
     }
   }, [symbolOrId]);
 
-  // Fetch Sector Peers from Neon Postgres
+  // Fetch Sector Peers from Neon Postgres (cached)
   useEffect(() => {
     let isCancelled = false;
+    const peersUrl = `${API_BASE}/companies/${encodeURIComponent(symbolOrId)}/peers`;
+    const cachedPeers = peekCachedJson<any>(peersUrl);
+    if (cachedPeers) {
+      setPeerData(cachedPeers);
+      setLoadingPeers(false);
+      return;
+    }
+
     const fetchPeers = async () => {
       setLoadingPeers(true);
       try {
-        const res = await fetch(`${API_BASE}/companies/${encodeURIComponent(symbolOrId)}/peers`);
-        if (res.ok) {
-          const json = await res.json();
-          if (!isCancelled) setPeerData(json);
-        }
+        const json = await cachedFetchJson<any>(peersUrl, { timeoutMs: 18000 });
+        if (!isCancelled) setPeerData(json);
       } catch (err) {
         console.warn('Could not fetch peer comparison:', err);
       } finally {
@@ -317,15 +329,20 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
   // Fetch Live Company Market News (30-min cache)
   useEffect(() => {
     let isCancelled = false;
+    const newsUrl = `${API_BASE}/companies/${encodeURIComponent(symbolOrId)}/news?limit=6`;
+    const cachedNews = peekCachedJson<any>(newsUrl);
+    if (cachedNews && Array.isArray(cachedNews.news)) {
+      setNewsItems(cachedNews.news);
+      setLoadingNews(false);
+      return;
+    }
+
     const fetchNews = async () => {
       setLoadingNews(true);
       try {
-        const res = await fetch(`${API_BASE}/companies/${encodeURIComponent(symbolOrId)}/news?limit=6`);
-        if (res.ok) {
-          const json = await res.json();
-          if (!isCancelled && Array.isArray(json.news)) {
-            setNewsItems(json.news);
-          }
+        const json = await cachedFetchJson<any>(newsUrl, { ttlMs: 15 * 60 * 1000, timeoutMs: 12000 });
+        if (!isCancelled && Array.isArray(json?.news)) {
+          setNewsItems(json.news);
         }
       } catch (err) {
         console.warn('Could not fetch market news:', err);

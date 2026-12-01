@@ -16,6 +16,7 @@ import {
   AlertCircle
 } from 'lucide-react';
 import { API_BASE } from '@/lib/api';
+import { cachedFetchJson, peekCachedJson } from '@/lib/dataCache';
 import { 
   formatFinancialValue, 
   formatPerShare, 
@@ -108,41 +109,35 @@ export const RiskIntelligenceView: React.FC<RiskIntelligenceViewProps> = ({
 
   const sym = ticker || 'ASIANPAINT.NS';
 
-  const loadRiskData = async () => {
+  const loadRiskData = async (forceRefresh: boolean = false) => {
+    const riskUrl = `${API_BASE}/companies/${encodeURIComponent(sym)}/risk`;
+    const cachedHit = !forceRefresh ? peekCachedJson<RiskData>(riskUrl) : null;
+
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
     }
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
-    const timeoutId = setTimeout(() => {
-      controller.abort();
-    }, 20000);
-
-    setLoading(true);
+    if (!cachedHit) {
+      setLoading(true);
+    } else {
+      setLoading(false);
+    }
     setError(null);
 
     try {
-      const res = await fetch(`${API_BASE}/companies/${encodeURIComponent(sym)}/risk`, {
-        signal: controller.signal,
-      });
-      if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        throw new Error(errJson.detail || `Server error: ${res.statusText}`);
-      }
-
-      const resData: RiskData = await res.json();
+      const resData = cachedHit ?? (await cachedFetchJson<RiskData>(riskUrl, {
+        forceRefresh,
+        timeoutMs: 20000,
+      }));
+      if (abortControllerRef.current !== controller) return;
       setData(resData);
     } catch (err: any) {
-      if (err.name === 'AbortError') {
-        if (abortControllerRef.current === controller) {
-          setError('Risk engine request timed out (20s). Click retry to evaluate.');
-        }
-        return;
+      if (abortControllerRef.current === controller) {
+        setError(err.message || 'Failed to fetch risk intelligence analysis');
       }
-      setError(err.message || 'Failed to fetch risk intelligence analysis');
     } finally {
-      clearTimeout(timeoutId);
       if (abortControllerRef.current === controller) {
         setLoading(false);
       }
@@ -216,7 +211,7 @@ export const RiskIntelligenceView: React.FC<RiskIntelligenceViewProps> = ({
           {isCold ? 'The live market server on Render may be waking up from standby. Click retry to connect.' : error}
         </p>
         <button
-          onClick={loadRiskData}
+          onClick={() => loadRiskData(true)}
           className="mt-4 px-4 py-2 rounded-lg bg-navy-800 text-xs font-medium text-gold-400 hover:text-white border border-gold-500/30 shadow-md"
         >
           Retry Risk Analysis
@@ -260,7 +255,7 @@ export const RiskIntelligenceView: React.FC<RiskIntelligenceViewProps> = ({
         </div>
 
         <button
-          onClick={loadRiskData}
+          onClick={() => loadRiskData(true)}
           disabled={loading}
           className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-navy-800 hover:bg-navy-750 text-slate-300 hover:text-white border border-navy-700 text-xs font-medium transition-colors self-start sm:self-auto"
         >

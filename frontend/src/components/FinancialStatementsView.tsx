@@ -17,6 +17,7 @@ import {
 import { CsvImportModal } from './CsvImportModal';
 import { PeriodFilterBar, EmptyPeriodSelectionFallback, ALL_YEARS, extractYear, isAnnualPeriod } from './PeriodFilterBar';
 import { API_BASE } from '@/lib/api';
+import { cachedFetchJson, peekCachedJson, invalidateCompanyCache } from '@/lib/dataCache';
 import { exportCompanyExcelModel, exportCompanyDatasetCsv } from '@/lib/exportExcel';
 import { 
   formatFinancialValue, 
@@ -61,16 +62,25 @@ export const FinancialStatementsView: React.FC<FinancialStatementsViewProps> = (
   const [isCsvModalOpen, setIsCsvModalOpen] = useState<boolean>(false);
   const [dataSourceNotice, setDataSourceNotice] = useState<string>('Connecting to Neon DB...');
 
-  // Fetch live company analysis dataset from FastAPI
+  // Fetch live company analysis dataset from FastAPI (shared client cache)
   const loadData = async (forceRefresh: boolean = false) => {
-    setLoading(true);
+    const sym = ticker || 'ASIANPAINT.NS';
+    const baseUrl = `${API_BASE}/companies/${encodeURIComponent(sym)}/analysis`;
+    const cachedHit = !forceRefresh ? peekCachedJson<any>(baseUrl) : null;
+
+    if (forceRefresh) {
+      invalidateCompanyCache(sym);
+      setLoading(true);
+    } else if (!cachedHit) {
+      setLoading(true);
+    }
+
     try {
-      const sym = ticker || 'ASIANPAINT.NS';
-      const res = await fetch(`${API_BASE}/companies/${encodeURIComponent(sym)}/analysis?refresh=${forceRefresh}`);
-      if (!res.ok) {
-        throw new Error(`Failed to load statements: ${res.statusText}`);
-      }
-      const data = await res.json();
+      const fetchUrl = forceRefresh ? `${baseUrl}?refresh=true` : baseUrl;
+      const data = cachedHit ?? (await cachedFetchJson<any>(fetchUrl, {
+        forceRefresh,
+        timeoutMs: 25000,
+      }));
       
       setCompanyInfo({
         id: data.company_id,

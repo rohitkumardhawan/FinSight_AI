@@ -4,6 +4,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { Search, Menu, X, Loader2, Upload, Database, Globe, Scale } from 'lucide-react';
 import { API_BASE } from '@/lib/api';
+import { cachedFetchJson } from '@/lib/dataCache';
 import { normalizeExchange, formatPerShare } from '@/lib/formatters';
 
 export interface CompanySearchResult {
@@ -104,25 +105,26 @@ export const Header: React.FC<HeaderProps> = ({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  // 0. Live Market Indices Polling (NIFTY 50, S&P 500, NASDAQ)
+  // 0. Live Market Indices Polling (NIFTY 50, BSE SENSEX, NIFTY BANK)
   useEffect(() => {
     let isMounted = true;
-    const fetchIndices = async () => {
+    const fetchIndices = async (forceRefresh: boolean = false) => {
       try {
-        const res = await fetch(`${API_BASE}/market/indices`);
-        if (res.ok) {
-          const json = await res.json();
-          if (isMounted && Array.isArray(json.indices) && json.indices.length > 0) {
-            setMarketIndices(json.indices);
-          }
+        const json = await cachedFetchJson<any>(`${API_BASE}/market/indices`, {
+          ttlMs: 60000,
+          forceRefresh,
+          timeoutMs: 10000,
+        });
+        if (isMounted && Array.isArray(json?.indices) && json.indices.length > 0) {
+          setMarketIndices(json.indices);
         }
       } catch {
         // Graceful silent fallback to default benchmarks
       }
     };
 
-    fetchIndices();
-    const interval = setInterval(fetchIndices, 60000); // 1-minute live poll
+    fetchIndices(false);
+    const interval = setInterval(() => fetchIndices(true), 60000); // 1-minute live poll
     return () => {
       isMounted = false;
       clearInterval(interval);
@@ -132,24 +134,24 @@ export const Header: React.FC<HeaderProps> = ({
   // 1. Fetch featured top NSE companies when search box opens with empty query
   const loadRecentCompanies = async () => {
     try {
-      const res = await fetch(`${API_BASE}/companies/search`);
-      if (res.ok) {
-        const data = await res.json();
-        const mapped: CompanySearchResult[] = (data || []).map((c: any) => ({
-          symbol: c.symbol || c.ticker,
-          name: c.name || c.company_name,
-          exchange: normalizeExchange(c.exchange, c.symbol),
-          sector: c.sector || 'Nifty 50',
-          currency: c.currency || 'INR',
-          is_cached: true,
-          data_source: c.data_source || 'neon_db',
-          price: c.price,
-          change_percent: c.change_percent,
-        }));
-        setRecentCompanies(mapped);
-        if (!searchTerm.trim()) {
-          setResults(mapped);
-        }
+      const data = await cachedFetchJson<any[]>(`${API_BASE}/companies/search`, {
+        ttlMs: 120000,
+        timeoutMs: 8000,
+      });
+      const mapped: CompanySearchResult[] = (data || []).map((c: any) => ({
+        symbol: c.symbol || c.ticker,
+        name: c.name || c.company_name,
+        exchange: normalizeExchange(c.exchange, c.symbol),
+        sector: c.sector || 'Nifty 50',
+        currency: c.currency || 'INR',
+        is_cached: true,
+        data_source: c.data_source || 'neon_db',
+        price: c.price,
+        change_percent: c.change_percent,
+      }));
+      setRecentCompanies(mapped);
+      if (!searchTerm.trim()) {
+        setResults(mapped);
       }
     } catch {
       // Gracefully silent if backend starting up

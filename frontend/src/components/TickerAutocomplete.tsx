@@ -31,10 +31,10 @@ async function preloadCompanyIndex(): Promise<CompanyAutocompleteItem[]> {
 
   globalPreloadPromise = (async () => {
     try {
-      // Fetch both featured/search and company listing in parallel
+      // Fetch both featured/search and compact company directory in parallel
       const [searchRes, listRes] = await Promise.allSettled([
         fetch(`${API_BASE}/companies/search?limit=15`),
-        fetch(`${API_BASE}/companies?limit=100`),
+        fetch(`${API_BASE}/companies?limit=100&compact=true`),
       ]);
 
       const mergedMap = new Map<string, CompanyAutocompleteItem>();

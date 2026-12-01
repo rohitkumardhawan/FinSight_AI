@@ -9,14 +9,15 @@ including the official Sector Median benchmark row.
 from typing import Dict, Any, List, Optional, Tuple
 import statistics
 import logging
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from datetime import datetime, timezone
 import yfinance as yf
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 from sqlalchemy import func, or_
 from app.models.company import Company
 from app.models.dataset import FinancialPeriod
 from app.financial.metrics import calculate_net_debt, calculate_ev_to_ebitda
+from app.core.sanitizer import sanitize_floats
 
 logger = logging.getLogger(__name__)
 
@@ -399,13 +400,72 @@ def get_sector_peers(symbol: str, db: Session) -> Dict[str, Any]:
                 except Exception as e:
                     logger.debug(f"Could not seed USD peer {candidate_sym}: {e}")
 
-    # 4. Query all candidate peers within exact same currency
-    all_candidates = db.query(Company).filter(
+    # 4. Query top candidate peers within exact same currency without pulling all 2,000+ rows
+    candidate_cols = load_only(
+        Company.id,
+        Company.symbol,
+        Company.ticker,
+        Company.company_name,
+        Company.sector,
+        Company.industry,
+        Company.currency,
+        Company.metadata_json,
+    )
+
+    base_filter = [
         Company.id != target_orm.id,
         func.upper(Company.symbol) != clean_sym,
         func.upper(Company.ticker) != clean_sym,
-        func.upper(Company.currency) == target_currency
-    ).all()
+        func.upper(Company.currency) == target_currency,
+    ]
+
+    sector_or_clauses = []
+    if sector and sector.lower() != "general":
+        sector_or_clauses.append(func.lower(Company.sector).like(f"%{sector.lower()}%"))
+    if industry and industry.lower() != "general":
+        sector_or_clauses.append(func.lower(Company.industry).like(f"%{industry.lower()}%"))
+    if "PAINT" in clean_sym or "ASIANPAINT" in clean_sym:
+        sector_or_clauses.append(Company.symbol.in_(["BERGEPAINT.NS", "KANSAINER.NS", "PIDILITIND.NS", "GRASIM.NS", "INDIGOPNTS.NS", "AKZOINDIA.NS"]))
+    if "360ONE" in clean_sym or "asset management" in industry.lower() or "wealth" in industry.lower():
+        sector_or_clauses.append(Company.symbol.in_(["HDFCAMC.NS", "ANANDRATHI.NS", "ABSLAMC.NS", "NAM-INDIA.NS", "MOTILALOFS.NS", "ICICIAMC.NS"]))
+
+    all_candidates: List[Company] = []
+    if sector_or_clauses:
+        all_candidates = (
+            db.query(Company)
+            .options(candidate_cols)
+            .filter(*base_filter, or_(*sector_or_clauses))
+            .limit(80)
+            .all()
+        )
+
+    if len(all_candidates) < 10:
+        existing_ids = {c.id for c in all_candidates}
+        fallback_cands = (
+            db.query(Company)
+            .options(candidate_cols)
+            .filter(*base_filter, Company.metadata_json.isnot(None))
+            .limit(60)
+            .all()
+        )
+        for fc in fallback_cands:
+            if fc.id not in existing_ids:
+                all_candidates.append(fc)
+                existing_ids.add(fc.id)
+
+    if len(all_candidates) < 5:
+        existing_ids = {c.id for c in all_candidates}
+        broad_cands = (
+            db.query(Company)
+            .options(candidate_cols)
+            .filter(*base_filter)
+            .limit(40)
+            .all()
+        )
+        for bc in broad_cands:
+            if bc.id not in existing_ids:
+                all_candidates.append(bc)
+                existing_ids.add(bc.id)
 
     # Priority Ranking Function
     def _rank_candidate(c: Company) -> Tuple[int, int, float]:
@@ -467,15 +527,24 @@ def get_sector_peers(symbol: str, db: Session) -> Dict[str, Any]:
     for comp in all_companies:
         m = _extract_metrics_for_company(comp, periods_by_comp.get(comp.id, []))
         initial_metrics.append(m)
-        if any(m.get(k) is None for k in ["price", "market_cap", "pe_ratio", "opm_pct", "net_margin_pct", "roe_pct", "revenue_growth_pct", "ev_to_ebitda", "ebitda_margin_pct", "price_to_book"]):
+        if any(m.get(k) is None for k in ["price", "market_cap", "pe_ratio", "opm_pct", "roe_pct"]):
             need_yf_symbols.append(m["symbol"])
 
-    # Concurrent yfinance fetch only for missing metrics
+    # Concurrent yfinance fetch only for missing core metrics (4s budget)
     if need_yf_symbols:
-        with ThreadPoolExecutor(max_workers=min(len(need_yf_symbols), 6)) as executor:
-            yf_results = list(executor.map(_fetch_yfinance_peer_info, need_yf_symbols))
+        yf_map: Dict[str, Dict[str, Any]] = {}
+        executor = ThreadPoolExecutor(max_workers=min(len(need_yf_symbols), 6))
+        try:
+            future_to_sym = {executor.submit(_fetch_yfinance_peer_info, sym): sym for sym in need_yf_symbols}
+            for fut, sym in future_to_sym.items():
+                try:
+                    yf_map[sym] = fut.result(timeout=4.0)
+                except (FuturesTimeoutError, Exception) as yf_err:
+                    logger.debug(f"Peer yfinance timeout/error for {sym}: {yf_err}")
+                    yf_map[sym] = {}
+        finally:
+            executor.shutdown(wait=False)
 
-        yf_map = dict(zip(need_yf_symbols, yf_results))
         for m in initial_metrics:
             sym = m["symbol"]
             if sym in yf_map:
@@ -519,13 +588,13 @@ def get_sector_peers(symbol: str, db: Session) -> Dict[str, Any]:
         "currency": target_metrics.get("currency", "INR")
     }
 
-    result = {
+    result = sanitize_floats({
         "target": target_metrics,
         "peers": peer_metrics_list,
         "sector_median": sector_median,
         "sector": sector,
         "count": len(peer_metrics_list) + 1
-    }
+    })
 
     _PEER_PAYLOAD_CACHE[clean_sym] = {"data": result, "_cached_at": now_ts}
     return result

@@ -3,12 +3,15 @@ from typing import List, Optional, Dict, Any
 from datetime import datetime, timezone
 import logging
 import asyncio
+import threading
+import time
+import yfinance as yf
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status, Request
 from fastapi.responses import StreamingResponse
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload, load_only
 from sqlalchemy import select, func, or_
 from app.core.limiter import limiter
-from app.db.session import get_db
+from app.db.session import get_db, SessionLocal
 from app.models.company import Company
 from app.models.financial_statement import FinancialStatement
 from app.models.financial_ratio import FinancialRatio
@@ -34,6 +37,78 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/companies", tags=["Companies"])
 
+# Fast in-memory TTL caches (eliminates repeated Neon DB round-trips & compute)
+_ANALYSIS_CACHE: Dict[str, tuple[Dict[str, Any], float]] = {}
+_DCF_DEFAULT_CACHE: Dict[str, tuple[Any, float]] = {}
+_RISK_CACHE: Dict[str, tuple[Any, float]] = {}
+_REPORT_PREVIEW_CACHE: Dict[str, tuple[Dict[str, Any], float]] = {}
+_COMPACT_DIR_CACHE: Dict[str, Any] = {"data": None, "ts": 0.0}
+_FAST_CACHE_TTL = 300.0  # 5 minutes
+
+
+def invalidate_company_caches(symbol: Optional[str] = None) -> None:
+    """Clears in-memory endpoint caches for a symbol (or all if symbol is None)."""
+    _COMPACT_DIR_CACHE["data"] = None
+    _COMPACT_DIR_CACHE["ts"] = 0.0
+    if not symbol:
+        _ANALYSIS_CACHE.clear()
+        _DCF_DEFAULT_CACHE.clear()
+        _RISK_CACHE.clear()
+        _REPORT_PREVIEW_CACHE.clear()
+        return
+    sym_key = symbol.strip().upper()
+    _ANALYSIS_CACHE.pop(sym_key, None)
+    _DCF_DEFAULT_CACHE.pop(sym_key, None)
+    _RISK_CACHE.pop(sym_key, None)
+    _REPORT_PREVIEW_CACHE.pop(sym_key, None)
+
+
+def _bg_refresh_quote(symbol_clean: str) -> None:
+    """Non-blocking background quote refresh for stale-while-revalidate cached companies."""
+    if SessionLocal is None:
+        return
+    db = SessionLocal()
+    try:
+        t = yf.Ticker(symbol_clean)
+        fast_info = getattr(t, "fast_info", None)
+        last_price = getattr(fast_info, "last_price", None) if fast_info else None
+        if not last_price:
+            return
+        company = db.execute(
+            select(Company).where(
+                or_(
+                    func.upper(Company.symbol) == symbol_clean,
+                    func.upper(Company.ticker) == symbol_clean,
+                )
+            )
+        ).scalar_one_or_none()
+        if company and company.metadata_json:
+            meta = dict(company.metadata_json)
+            quote = dict(meta.get("quote", {}))
+            quote["current_price"] = float(last_price)
+            quote["quote_updated_at"] = datetime.now(timezone.utc).isoformat()
+            meta["quote"] = quote
+            company.metadata_json = meta
+            db.commit()
+            invalidate_company_caches(symbol_clean)
+    except Exception as exc:
+        logger.debug(f"Background quote refresh error for {symbol_clean}: {exc}")
+    finally:
+        db.close()
+
+
+def _bg_index_rag_chunks(company_id: int, parsed: Any) -> None:
+    """Non-blocking background pgvector embedding & RAG chunk indexing."""
+    if SessionLocal is None:
+        return
+    db = SessionLocal()
+    try:
+        index_company_chunks(db, company_id, parsed)
+    except Exception as e:
+        logger.error(f"Background RAG indexing failed for company {company_id}: {e}")
+    finally:
+        db.close()
+
 @router.get("/search")
 async def search_company_tickers(
     q: Optional[str] = Query(None, description="Company name or ticker query"),
@@ -53,9 +128,15 @@ def list_companies(
     skip: int = Query(0, ge=0, description="Offset for pagination"),
     limit: int = Query(20, ge=1, le=100, description="Page limit"),
     q: Optional[str] = Query(None, description="Search ticker, company name, or sector"),
+    compact: bool = Query(False, description="Strip heavy nested payloads from metadata_json for fast directory loads"),
     db: Session = Depends(get_db)
 ):
     """List companies with pagination and optional search filter."""
+    now_ts = time.monotonic()
+    if compact and not q and skip == 0 and limit == 100:
+        if _COMPACT_DIR_CACHE["data"] is not None and (now_ts - _COMPACT_DIR_CACHE["ts"]) < 120.0:
+            return _COMPACT_DIR_CACHE["data"]
+
     query = select(Company)
     if q and q.strip():
         search_term = f"%{q.strip().lower()}%"
@@ -67,7 +148,43 @@ def list_companies(
             )
         )
     query = query.order_by(Company.ticker.asc()).offset(skip).limit(limit)
-    return db.execute(query).scalars().all()
+    rows = db.execute(query).scalars().all()
+
+    if not compact:
+        return rows
+
+    compact_out = []
+    for c in rows:
+        meta = c.metadata_json or {}
+        quote = meta.get("quote") or {}
+        slim_meta = {
+            "quote": {
+                "current_price": quote.get("current_price"),
+                "change_percent": quote.get("change_percent"),
+                "market_cap": quote.get("market_cap") or meta.get("market_cap"),
+            }
+        }
+        compact_out.append({
+            "id": c.id,
+            "ticker": c.ticker,
+            "symbol": c.symbol,
+            "company_name": c.company_name,
+            "exchange": c.exchange,
+            "sector": c.sector,
+            "industry": c.industry,
+            "country": c.country,
+            "currency": c.currency,
+            "data_source": c.data_source,
+            "last_synced_at": c.last_synced_at,
+            "metadata_json": slim_meta,
+            "created_at": c.created_at,
+            "updated_at": c.updated_at,
+        })
+
+    if not q and skip == 0 and limit == 100 and compact_out:
+        _COMPACT_DIR_CACHE["data"] = compact_out
+        _COMPACT_DIR_CACHE["ts"] = now_ts
+    return compact_out
 
 @router.get("/ticker/{ticker}", response_model=CompanyResponse)
 def get_company_by_ticker(ticker: str, db: Session = Depends(get_db)):
@@ -102,10 +219,20 @@ def get_or_fetch_company_analysis(
     """
     symbol_clean = symbol.strip().upper()
     now_utc = datetime.now(timezone.utc)
+    now_mono = time.monotonic()
 
-    # 1. Check if Company exists in Neon DB
+    if refresh:
+        invalidate_company_caches(symbol_clean)
+    else:
+        cached_entry = _ANALYSIS_CACHE.get(symbol_clean)
+        if cached_entry and (now_mono - cached_entry[1]) < _FAST_CACHE_TTL:
+            return cached_entry[0]
+
+    # 1. Check if Company exists in Neon DB (eager-load only periods, never rag_chunks/documents)
     company = db.execute(
-        select(Company).where(
+        select(Company)
+        .options(selectinload(Company.periods))
+        .where(
             or_(
                 func.upper(Company.symbol) == symbol_clean,
                 func.upper(Company.ticker) == symbol_clean
@@ -353,18 +480,8 @@ def get_or_fetch_company_analysis(
                     need_quote_refresh = True
 
                 if need_quote_refresh:
-                    try:
-                        t = yf.Ticker(symbol_clean)
-                        fast_info = getattr(t, "fast_info", None)
-                        if fast_info and getattr(fast_info, "last_price", None):
-                            quote["current_price"] = fast_info.last_price
-                            quote["quote_updated_at"] = now_utc.isoformat()
-                            meta = dict(company.metadata_json)
-                            meta["quote"] = quote
-                            company.metadata_json = meta
-                            db.commit()
-                    except Exception as q_err:
-                        logger.debug(f"Fast quote refresh error: {q_err}")
+                    # Stale-while-revalidate: refresh live quote in background so cached view responds instantly
+                    threading.Thread(target=_bg_refresh_quote, args=(symbol_clean,), daemon=True).start()
 
                 cached_insights = company.metadata_json.get("auto_insights", {})
                 if (company.currency or "").upper() == "INR" and cached_insights:
@@ -437,7 +554,7 @@ def get_or_fetch_company_analysis(
                     except Exception as err:
                         logger.debug(f"Failed to refresh cached trends: {err}")
 
-                return sanitize_floats({
+                payload_cached = sanitize_floats({
                     "company_id": company.id,
                     "symbol": company.symbol or company.ticker,
                     "company_name": company.company_name,
@@ -452,6 +569,8 @@ def get_or_fetch_company_analysis(
                     "scenarios": cached_scenarios,
                     "auto_insights": cached_insights
                 })
+                _ANALYSIS_CACHE[symbol_clean] = (payload_cached, time.monotonic())
+                return payload_cached
 
     # 3. Auto-fetch live financials
     try:
@@ -512,26 +631,22 @@ def get_or_fetch_company_analysis(
         company.metadata_json = meta_payload
         db.commit()
 
-    # 5. Persist Financial Periods
+    # 5. Persist Financial Periods in one batch
     db.query(FinancialPeriod).filter(FinancialPeriod.company_id == company.id).delete()
-    db.commit()
-
-    for p in parsed.periods:
-        fp = FinancialPeriod(
+    db.add_all([
+        FinancialPeriod(
             company_id=company.id,
             fiscal_year=p.fiscal_year,
             fiscal_period=p.fiscal_period,
             statement_type=p.statement_type,
             metrics_json=p.model_dump()
         )
-        db.add(fp)
+        for p in parsed.periods
+    ])
     db.commit()
 
-    # 6. Index RAG chunks into pgvector
-    try:
-        index_company_chunks(db, company.id, parsed)
-    except Exception as e:
-        logger.error(f"Failed to index RAG chunks for company {company.id}: {e}")
+    # 6. Index RAG chunks into pgvector asynchronously (never block initial API response)
+    threading.Thread(target=_bg_index_rag_chunks, args=(company.id, parsed), daemon=True).start()
 
     # Synchronize canonical trailing_pe on live parsed scenarios
     live_pe = parsed.raw_metadata.get("trailing_pe")
@@ -541,7 +656,7 @@ def get_or_fetch_company_analysis(
         except Exception:
             pass
 
-    return sanitize_floats({
+    payload_live = sanitize_floats({
         "company_id": company.id,
         "symbol": company.symbol,
         "company_name": company.company_name,
@@ -556,6 +671,8 @@ def get_or_fetch_company_analysis(
         "scenarios": parsed.scenarios,
         "auto_insights": parsed.auto_insights
     })
+    _ANALYSIS_CACHE[symbol_clean] = (payload_live, time.monotonic())
+    return payload_live
 
 @router.get("/{symbol}/peers")
 def get_company_sector_peers(
@@ -661,6 +778,14 @@ def _resolve_company_and_periods(symbol: str, db: Session) -> tuple[Company, Lis
             detail=f"Company with symbol '{symbol}' not found."
         )
 
+    # Query periods ONCE instead of double-loading company.periods + FinancialPeriod query
+    periods = (
+        db.query(FinancialPeriod)
+        .filter(FinancialPeriod.company_id == company.id)
+        .order_by(FinancialPeriod.fiscal_year.asc())
+        .all()
+    )
+
     # Check for stale unconverted INR cache (e.g. INFY.NS or market_cap / revenue > 100)
     quote_meta = (company.metadata_json or {}).get("quote", {})
     mcap = quote_meta.get("market_cap") or quote_meta.get("marketCap") or (company.metadata_json or {}).get("market_cap")
@@ -673,7 +798,7 @@ def _resolve_company_and_periods(symbol: str, db: Session) -> tuple[Company, Lis
         if symbol_clean == "INFY.NS":
             needs_re_sync = True
         elif mcap and float(mcap) > 0:
-            for p in (company.periods or []):
+            for p in periods:
                 mj = p.metrics_json or {}
                 rev = mj.get("revenue")
                 if rev and float(rev) > 0 and (float(mcap) / float(rev)) > 100:
@@ -695,15 +820,14 @@ def _resolve_company_and_periods(symbol: str, db: Session) -> tuple[Company, Lis
                     )
                 )
             ).scalars().first()
+            periods = (
+                db.query(FinancialPeriod)
+                .filter(FinancialPeriod.company_id == company.id)
+                .order_by(FinancialPeriod.fiscal_year.asc())
+                .all()
+            )
         except Exception as ref_err:
             logger.warning(f"Failed to auto-refresh pre-FX company in _resolve_company_and_periods: {ref_err}")
-
-    periods = (
-        db.query(FinancialPeriod)
-        .filter(FinancialPeriod.company_id == company.id)
-        .order_by(FinancialPeriod.fiscal_year.asc())
-        .all()
-    )
 
     if not periods:
         try:
@@ -720,6 +844,21 @@ def _resolve_company_and_periods(symbol: str, db: Session) -> tuple[Company, Lis
     return company, periods
 
 
+def _is_default_dcf_request(req: Optional[DCFRequest]) -> bool:
+    if req is None:
+        return True
+    return (
+        req.growth_rate is None
+        and req.wacc is None
+        and req.terminal_growth_rate is None
+        and (req.projection_years in (None, 5))
+        and req.free_cash_flow is None
+        and req.net_debt is None
+        and req.shares_outstanding is None
+        and req.current_price is None
+    )
+
+
 @router.post("/{symbol}/dcf", response_model=DCFResponse)
 def calculate_company_dcf(
     symbol: str,
@@ -733,10 +872,20 @@ def calculate_company_dcf(
     - Generates 5x5 Sensitivity Matrix (WACC vs Terminal Growth)
     - Enforces wacc > terminal_growth + 0.01 (HTTP 422 if violated)
     """
+    sym_key = symbol.strip().upper()
+    is_default = _is_default_dcf_request(req)
+    now_mono = time.monotonic()
+    if is_default:
+        cached = _DCF_DEFAULT_CACHE.get(sym_key)
+        if cached and (now_mono - cached[1]) < _FAST_CACHE_TTL:
+            return cached[0]
+
     try:
         company, periods = _resolve_company_and_periods(symbol, db)
-        res = calculate_dcf(company, periods, req)
-        return sanitize_floats(res)
+        res = sanitize_floats(calculate_dcf(company, periods, req))
+        if is_default:
+            _DCF_DEFAULT_CACHE[sym_key] = (res, time.monotonic())
+        return res
     except HTTPException:
         raise
     except Exception as e:
@@ -750,10 +899,17 @@ def calculate_company_dcf(
 @router.get("/{symbol}/dcf", response_model=DCFResponse)
 def get_company_default_dcf(symbol: str, db: Session = Depends(get_db)):
     """Convenience GET endpoint to compute DCF with auto-seeded defaults."""
+    sym_key = symbol.strip().upper()
+    now_mono = time.monotonic()
+    cached = _DCF_DEFAULT_CACHE.get(sym_key)
+    if cached and (now_mono - cached[1]) < _FAST_CACHE_TTL:
+        return cached[0]
+
     try:
         company, periods = _resolve_company_and_periods(symbol, db)
-        res = calculate_dcf(company, periods, None)
-        return sanitize_floats(res)
+        res = sanitize_floats(calculate_dcf(company, periods, None))
+        _DCF_DEFAULT_CACHE[sym_key] = (res, time.monotonic())
+        return res
     except HTTPException:
         raise
     except Exception as e:
@@ -774,10 +930,17 @@ def get_company_risk_intelligence(symbol: str, db: Session = Depends(get_db)):
     - Earnings Quality (FCF / Net Income conversion, <0.70 warning)
     - 3 Grounded Gemini watchpoints (with deterministic fallback)
     """
+    sym_key = symbol.strip().upper()
+    now_mono = time.monotonic()
+    cached = _RISK_CACHE.get(sym_key)
+    if cached and (now_mono - cached[1]) < _FAST_CACHE_TTL:
+        return cached[0]
+
     try:
         company, periods = _resolve_company_and_periods(symbol, db)
-        res = calculate_risk_intelligence(company, periods)
-        return sanitize_floats(res)
+        res = sanitize_floats(calculate_risk_intelligence(company, periods))
+        _RISK_CACHE[sym_key] = (res, time.monotonic())
+        return res
     except HTTPException:
         raise
     except Exception as e:
@@ -794,8 +957,16 @@ def preview_company_research_report(symbol: str, db: Session = Depends(get_db)):
     Returns structured JSON preview of the publication-grade research report:
     Executive thesis, DCF valuation summary, pruned financials, and risk scorecard.
     """
+    sym_key = symbol.strip().upper()
+    now_mono = time.monotonic()
+    cached = _REPORT_PREVIEW_CACHE.get(sym_key)
+    if cached and (now_mono - cached[1]) < _FAST_CACHE_TTL:
+        return cached[0]
+
     company, periods = _resolve_company_and_periods(symbol, db)
-    return get_report_preview_data(company, periods, db)
+    res = get_report_preview_data(company, periods, db)
+    _REPORT_PREVIEW_CACHE[sym_key] = (res, time.monotonic())
+    return res
 
 
 @router.get("/{symbol}/report/pdf")

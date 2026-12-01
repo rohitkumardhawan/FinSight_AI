@@ -8,6 +8,8 @@ and official SEC EDGAR 10-K XBRL facts.
 
 from typing import Dict, Any, List, Optional
 from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+import time
 import logging
 import pandas as pd
 import httpx
@@ -68,12 +70,25 @@ FALLBACK_FX_RATES: Dict[tuple[str, str], float] = {
 }
 
 
+_FX_CACHE: Dict[tuple[str, str], tuple[float, float]] = {}
+_FX_CACHE_TTL = 3600.0  # 1 hour
+
+
 def get_fx_rate(from_curr: str, to_curr: str) -> float:
-    """Fetches live FX rate from Yahoo Finance with fallback matrix."""
+    """Fetches live FX rate from Yahoo Finance with 1h memory cache and fallback matrix."""
     from_curr = (from_curr or "").strip().upper()
     to_curr = (to_curr or "").strip().upper()
     if not from_curr or not to_curr or from_curr == to_curr:
         return 1.0
+
+    now_ts = time.monotonic()
+    cached = _FX_CACHE.get((from_curr, to_curr))
+    if cached and (now_ts - cached[1]) < _FX_CACHE_TTL:
+        return cached[0]
+
+    def _cache_and_return(rate: float) -> float:
+        _FX_CACHE[(from_curr, to_curr)] = (rate, now_ts)
+        return rate
 
     # 1. Try yfinance live pair
     for pair in [f"{from_curr}{to_curr}=X", f"{from_curr}={to_curr}"]:
@@ -86,12 +101,12 @@ def get_fx_rate(from_curr: str, to_curr: str) -> float:
                 except Exception:
                     pass
             if px and float(px) > 0:
-                return float(px)
+                return _cache_and_return(float(px))
             hist = t.history(period="5d")
             if hist is not None and not hist.empty:
                 val = float(hist["Close"].iloc[-1])
                 if val > 0:
-                    return val
+                    return _cache_and_return(val)
         except Exception:
             pass
 
@@ -105,15 +120,15 @@ def get_fx_rate(from_curr: str, to_curr: str) -> float:
             except Exception:
                 pass
         if px_rev and float(px_rev) > 0:
-            return 1.0 / float(px_rev)
+            return _cache_and_return(1.0 / float(px_rev))
     except Exception:
         pass
 
     # 3. Fallback table
     if (from_curr, to_curr) in FALLBACK_FX_RATES:
-        return FALLBACK_FX_RATES[(from_curr, to_curr)]
+        return _cache_and_return(FALLBACK_FX_RATES[(from_curr, to_curr)])
     if (to_curr, from_curr) in FALLBACK_FX_RATES:
-        return 1.0 / FALLBACK_FX_RATES[(to_curr, from_curr)]
+        return _cache_and_return(1.0 / FALLBACK_FX_RATES[(to_curr, from_curr)])
 
     return 1.0
 
@@ -328,9 +343,53 @@ def fetch_company_data(symbol: str) -> ParsedCompanyDataset:
     """
     Fetches full financial statements, ratios, price history, and market quote
     for a given symbol (Indian or US/Global), and normalizes it into ParsedCompanyDataset.
+    Uses concurrent threads for quote, price history, annual/quarterly statements, and 10Y backfill.
     """
     clean_symbol = symbol.strip().upper()
     ticker = yf.Ticker(clean_symbol)
+
+    def _fetch_price_hist(sym: str) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        try:
+            hist = yf.Ticker(sym).history(period="5y", interval="1mo")
+            if hist is not None and not hist.empty:
+                for idx, row in hist.iterrows():
+                    dt_str = idx.strftime("%Y-%m-%d") if hasattr(idx, "strftime") else str(idx)
+                    close_px = float(row.get("Close", 0))
+                    if pd.notna(close_px) and close_px > 0:
+                        out.append({"date": dt_str, "price": round(close_px, 2)})
+        except Exception as ex:
+            logger.warning(f"Failed to fetch price history for {sym}: {ex}")
+        return out
+
+    def _fetch_quarterly_stmts(sym: str):
+        qt = yf.Ticker(sym)
+        qi = getattr(qt, "quarterly_income_stmt", None)
+        if qi is None or (isinstance(qi, pd.DataFrame) and qi.empty):
+            qi = getattr(qt, "quarterly_financials", None)
+        qb = getattr(qt, "quarterly_balance_sheet", None)
+        qc = getattr(qt, "quarterly_cashflow", None)
+        if qc is None or (isinstance(qc, pd.DataFrame) and qc.empty):
+            qc = getattr(qt, "quarterly_cash_flow", None)
+        return qi, qb, qc
+
+    def _fetch_annual_stmts(t_obj: yf.Ticker):
+        inc = getattr(t_obj, "income_stmt", None)
+        bal = getattr(t_obj, "balance_sheet", None)
+        cf = getattr(t_obj, "cashflow", None)
+        return inc, bal, cf
+
+    def _fetch_backfill(sym: str):
+        if sym.endswith(".NS") or sym.endswith(".BO"):
+            from app.services.historical_backfill import fetch_screener_10y_periods
+            return ("screener", fetch_screener_10y_periods(sym))
+        return ("sec", get_sec_edgar_annual_periods(sym, set()))
+
+    io_executor = ThreadPoolExecutor(max_workers=4)
+    hist_future = io_executor.submit(_fetch_price_hist, clean_symbol)
+    q_future = io_executor.submit(_fetch_quarterly_stmts, clean_symbol)
+    ann_future = io_executor.submit(_fetch_annual_stmts, yf.Ticker(clean_symbol))
+    backfill_future = io_executor.submit(_fetch_backfill, clean_symbol)
 
     # 1. Fetch Company Info / Profile with fast_info fallback
     info: Dict[str, Any] = {}
@@ -341,6 +400,7 @@ def fetch_company_data(symbol: str) -> ParsedCompanyDataset:
 
     # Fallback to fast_info for critical pricing/exchange data
     fast_info = getattr(ticker, "fast_info", None)
+    fell_back_to_bo = False
 
     # Automatic .BO fallback for rare Indian SME/BSE-only equities when .NS returns empty
     if clean_symbol.endswith(".NS") and not info and (not fast_info or not getattr(fast_info, "last_price", None)):
@@ -354,6 +414,7 @@ def fetch_company_data(symbol: str) -> ParsedCompanyDataset:
                 ticker = bo_ticker
                 info = bo_info
                 fast_info = bo_fast
+                fell_back_to_bo = True
         except Exception as bo_err:
             logger.debug(f"BSE fallback check error for {clean_symbol}: {bo_err}")
 
@@ -423,23 +484,27 @@ def fetch_company_data(symbol: str) -> ParsedCompanyDataset:
     if not industry:
         industry = "General"
 
-    # 2. Fetch Price History (5y monthly)
+    # 2. Collect Price History (5y monthly) from parallel worker
     price_history: List[Dict[str, Any]] = []
-    try:
-        hist = ticker.history(period="5y", interval="1mo")
-        if hist is not None and not hist.empty:
-            for idx, row in hist.iterrows():
-                dt_str = idx.strftime("%Y-%m-%d") if hasattr(idx, "strftime") else str(idx)
-                close_px = float(row.get("Close", 0))
-                if pd.notna(close_px) and close_px > 0:
-                    price_history.append({"date": dt_str, "price": round(close_px, 2)})
-    except Exception as ex:
-        logger.warning(f"Failed to fetch price history for {clean_symbol}: {ex}")
+    if fell_back_to_bo:
+        price_history = _fetch_price_hist(ticker.ticker)
+    else:
+        try:
+            price_history = hist_future.result(timeout=12.0)
+        except (FuturesTimeoutError, Exception) as ex:
+            logger.warning(f"Failed/timed out fetching price history for {clean_symbol}: {ex}")
 
-    # 3. Fetch Financial Statements
-    income_stmt = getattr(ticker, "income_stmt", None)
-    balance_sheet = getattr(ticker, "balance_sheet", None)
-    cashflow = getattr(ticker, "cashflow", None)
+    # 3. Collect Financial Statements from parallel worker
+    if fell_back_to_bo:
+        income_stmt, balance_sheet, cashflow = _fetch_annual_stmts(ticker)
+    else:
+        try:
+            income_stmt, balance_sheet, cashflow = ann_future.result(timeout=15.0)
+        except (FuturesTimeoutError, Exception) as ex:
+            logger.warning(f"Annual statement fetch timeout/error for {clean_symbol}: {ex}")
+            income_stmt = getattr(ticker, "income_stmt", None)
+            balance_sheet = getattr(ticker, "balance_sheet", None)
+            cashflow = getattr(ticker, "cashflow", None)
 
     # Determine unique fiscal dates in ascending order
     all_dates = set()
@@ -595,15 +660,12 @@ def fetch_company_data(symbol: str) -> ParsedCompanyDataset:
         )
         periods.append(record)
 
-    # 3b. Fetch Quarterly Statements (last 4-6 quarters)
+    # 3b. Collect Quarterly Statements (last 4-6 quarters) from parallel worker
     try:
-        q_income_stmt = getattr(ticker, "quarterly_income_stmt", None)
-        if q_income_stmt is None or (isinstance(q_income_stmt, pd.DataFrame) and q_income_stmt.empty):
-            q_income_stmt = getattr(ticker, "quarterly_financials", None)
-        q_balance_sheet = getattr(ticker, "quarterly_balance_sheet", None)
-        q_cashflow = getattr(ticker, "quarterly_cashflow", None)
-        if q_cashflow is None or (isinstance(q_cashflow, pd.DataFrame) and q_cashflow.empty):
-            q_cashflow = getattr(ticker, "quarterly_cash_flow", None)
+        if fell_back_to_bo:
+            q_income_stmt, q_balance_sheet, q_cashflow = _fetch_quarterly_stmts(ticker.ticker)
+        else:
+            q_income_stmt, q_balance_sheet, q_cashflow = q_future.result(timeout=12.0)
 
         q_dates = set()
         for q_stmt in (q_income_stmt, q_balance_sheet, q_cashflow):
@@ -800,11 +862,20 @@ def fetch_company_data(symbol: str) -> ParsedCompanyDataset:
     except Exception as q_err:
         logger.warning(f"Failed to fetch quarterly statements for {clean_symbol}: {q_err}")
 
-    # 3c. Backfill US stocks missing annual periods from SEC EDGAR (2017–2026)
-    if not (clean_symbol.endswith(".NS") or clean_symbol.endswith(".BO")):
+    # 3c & 3c-1. Collect parallel SEC EDGAR / Screener.in 10Y historical backfill
+    historical_10y_synced = False
+    try:
+        bf_source, bf_periods = backfill_future.result(timeout=10.0)
+    except (FuturesTimeoutError, Exception) as bf_err:
+        logger.debug(f"Backfill worker timeout/error for {clean_symbol}: {bf_err}")
+        bf_source, bf_periods = ("none", [])
+    finally:
+        io_executor.shutdown(wait=False)
+
+    if bf_source == "sec" and bf_periods:
         try:
             existing_years = {p.fiscal_year for p in periods if p.statement_type != "quarterly" and p.fiscal_year}
-            sec_periods = get_sec_edgar_annual_periods(clean_symbol, existing_years)
+            sec_periods = [sp for sp in bf_periods if sp.fiscal_year and sp.fiscal_year not in existing_years]
             if sec_periods:
                 annual_p = [p for p in periods if p.statement_type != "quarterly"] + sec_periods
                 annual_p.sort(key=lambda p: p.fiscal_year or 0)
@@ -813,15 +884,12 @@ def fetch_company_data(symbol: str) -> ParsedCompanyDataset:
         except Exception as sec_merge_err:
             logger.debug(f"SEC EDGAR backfill error for {clean_symbol}: {sec_merge_err}")
 
-    # 3c-1. Backfill Indian stocks missing annual periods from Screener.in (FY2017–FY2026)
-    historical_10y_synced = False
-    if clean_symbol.endswith(".NS") or clean_symbol.endswith(".BO") or trading_currency == "INR":
+    if bf_source == "screener" or (clean_symbol.endswith(".NS") or clean_symbol.endswith(".BO") or trading_currency == "INR"):
         try:
-            from app.services.historical_backfill import fetch_screener_10y_periods
             annual_p = [p for p in periods if p.statement_type != "quarterly"]
             if len(annual_p) < 6:
                 existing_years = {p.fiscal_year for p in annual_p if p.fiscal_year}
-                screener_periods = fetch_screener_10y_periods(clean_symbol)
+                screener_periods = bf_periods if bf_source == "screener" else []
                 to_add = [sp for sp in screener_periods if sp.fiscal_year and sp.fiscal_year not in existing_years]
                 if to_add:
                     annual_p = annual_p + to_add

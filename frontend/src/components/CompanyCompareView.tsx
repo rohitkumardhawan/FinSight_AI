@@ -17,6 +17,7 @@ import {
   HelpCircle
 } from 'lucide-react';
 import { API_BASE } from '@/lib/api';
+import { cachedFetchJson } from '@/lib/dataCache';
 import { TickerAutocomplete } from './TickerAutocomplete';
 import {
   formatFinancialValue,
@@ -80,21 +81,14 @@ export const CompanyCompareView: React.FC<CompanyCompareViewProps> = ({
       return metricCacheRef.current.get(cleanSym)!;
     }
     
-    // Fetch analysis and DCF in parallel
+    // Fetch analysis and DCF in parallel through shared client cache
     const [analysisRes, dcfRes] = await Promise.allSettled([
-      fetch(`${API_BASE}/companies/${encodeURIComponent(cleanSym)}/analysis`),
-      fetch(`${API_BASE}/companies/${encodeURIComponent(cleanSym)}/dcf`)
+      cachedFetchJson<any>(`${API_BASE}/companies/${encodeURIComponent(cleanSym)}/analysis`, { timeoutMs: 25000 }),
+      cachedFetchJson<any>(`${API_BASE}/companies/${encodeURIComponent(cleanSym)}/dcf`, { timeoutMs: 20000 })
     ]);
 
-    let analysis: any = {};
-    if (analysisRes.status === 'fulfilled' && analysisRes.value.ok) {
-      analysis = await analysisRes.value.json();
-    }
-
-    let dcf: any = {};
-    if (dcfRes.status === 'fulfilled' && dcfRes.value.ok) {
-      dcf = await dcfRes.value.json();
-    }
+    const analysis: any = analysisRes.status === 'fulfilled' ? analysisRes.value : {};
+    const dcf: any = dcfRes.status === 'fulfilled' ? dcfRes.value : {};
 
     const periods: any[] = (analysis.periods || []).filter(
       (p: any) => p.statement_type !== 'quarterly' && (!p.fiscal_period || p.fiscal_period.toUpperCase().startsWith('FY'))

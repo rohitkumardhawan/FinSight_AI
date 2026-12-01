@@ -16,6 +16,7 @@ import {
   HelpCircle
 } from 'lucide-react';
 import { API_BASE } from '@/lib/api';
+import { invalidateCompanyCache } from '@/lib/dataCache';
 
 export interface CsvPreviewRow {
   row_number: number;
@@ -211,6 +212,7 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
       }
 
       const resData = await response.json();
+      invalidateCompanyCache(companyTicker);
       setImportResult({
         success: true,
         statements_inserted: resData.statements_inserted || 0,

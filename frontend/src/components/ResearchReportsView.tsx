@@ -20,6 +20,7 @@ import {
   FileSpreadsheet
 } from 'lucide-react';
 import { API_BASE } from '@/lib/api';
+import { cachedFetchJson, peekCachedJson } from '@/lib/dataCache';
 import { exportCompanyExcelModel, exportCompanyDatasetCsv } from '@/lib/exportExcel';
 import { 
   formatFinancialValue, 
@@ -104,30 +105,27 @@ export const ResearchReportsView: React.FC<ResearchReportsViewProps> = ({
 
   const sym = ticker || 'ASIANPAINT.NS';
 
-  // 1. Fetch Report Preview
-  const fetchReportPreview = async () => {
-    setLoading(true);
+  // 1. Fetch Report Preview (cached)
+  const fetchReportPreview = async (forceRefresh: boolean = false) => {
+    const previewUrl = `${API_BASE}/companies/${encodeURIComponent(sym)}/report/preview`;
+    const cachedHit = !forceRefresh ? peekCachedJson<ReportPreviewData>(previewUrl) : null;
+    if (!cachedHit) {
+      setLoading(true);
+    } else {
+      setReport(cachedHit);
+      setLoading(false);
+      return;
+    }
     setError(null);
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 12000);
     try {
-      const res = await fetch(`${API_BASE}/companies/${encodeURIComponent(sym)}/report/preview`, {
-        signal: controller.signal
+      const data = await cachedFetchJson<ReportPreviewData>(previewUrl, {
+        forceRefresh,
+        timeoutMs: 12000,
       });
-      clearTimeout(timeoutId);
-      if (!res.ok) {
-        throw new Error(`Failed to load research report (HTTP ${res.status})`);
-      }
-      const data: ReportPreviewData = await res.json();
       setReport(data);
     } catch (err: any) {
-      clearTimeout(timeoutId);
       console.error('Error fetching report preview:', err);
-      if (err.name === 'AbortError') {
-        setError('Request timed out while connecting to the report engine. Click Retry to reconnect.');
-      } else {
-        setError(err.message || 'Unable to generate research report preview.');
-      }
+      setError(err.message || 'Unable to generate research report preview.');
     } finally {
       setLoading(false);
     }
@@ -231,7 +229,7 @@ export const ResearchReportsView: React.FC<ResearchReportsViewProps> = ({
 
         <div className="flex items-center gap-3 flex-wrap">
           <button
-            onClick={fetchReportPreview}
+            onClick={() => fetchReportPreview(true)}
             disabled={loading}
             className="p-2.5 rounded-lg bg-navy-850 hover:bg-navy-800 text-slate-300 border border-navy-700 transition-colors disabled:opacity-50"
             title="Refresh Preview"
@@ -322,7 +320,7 @@ export const ResearchReportsView: React.FC<ResearchReportsViewProps> = ({
           </p>
           <div className="flex items-center justify-center gap-3 pt-2">
             <button
-              onClick={fetchReportPreview}
+              onClick={() => fetchReportPreview(true)}
               className="inline-flex items-center gap-2 px-5 py-2.5 bg-navy-800 hover:bg-navy-750 text-gold-400 hover:text-gold-300 border border-gold-500/30 rounded-lg text-sm font-semibold transition-colors shadow-md"
             >
               <RefreshCw className="h-4 w-4" />

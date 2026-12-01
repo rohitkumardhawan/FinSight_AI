@@ -9,13 +9,20 @@ cached Neon Postgres records.
 from typing import List, Dict, Any, Optional
 import logging
 import asyncio
+import time
 import httpx
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 from sqlalchemy import select, or_, func
 
 from app.models.company import Company
 
 logger = logging.getLogger(__name__)
+
+# Fast in-memory caches for autocomplete search (<5ms repeat latency)
+_FEATURED_CACHE: Dict[str, Any] = {"data": None, "ts": 0.0}
+_SEARCH_CACHE: Dict[str, Dict[str, Any]] = {}
+FEATURED_CACHE_TTL = 300.0  # 5 minutes
+SEARCH_CACHE_TTL = 120.0    # 2 minutes
 
 FEATURED_NSE_LIST = [
     "ASIANPAINT.NS",
@@ -51,9 +58,25 @@ def _normalize_exchange(symbol: str, raw_exchange: str) -> str:
 
 def _get_featured_companies(db: Session, limit: int = 10) -> List[Dict[str, Any]]:
     """Returns top 8-10 featured Indian companies with live cached prices from Neon Postgres."""
+    now_ts = time.monotonic()
+    if _FEATURED_CACHE["data"] is not None and (now_ts - _FEATURED_CACHE["ts"]) < FEATURED_CACHE_TTL:
+        return _FEATURED_CACHE["data"][:limit]
+
     try:
         companies = db.execute(
-            select(Company).where(Company.symbol.in_(FEATURED_NSE_LIST))
+            select(Company)
+            .options(
+                load_only(
+                    Company.id,
+                    Company.symbol,
+                    Company.ticker,
+                    Company.company_name,
+                    Company.sector,
+                    Company.currency,
+                    Company.metadata_json,
+                )
+            )
+            .where(Company.symbol.in_(FEATURED_NSE_LIST))
         ).scalars().all()
 
         comp_dict = {c.symbol: c for c in companies if c.symbol}
@@ -83,10 +106,11 @@ def _get_featured_companies(db: Session, limit: int = 10) -> List[Dict[str, Any]
                 "change_percent": change_percent,
                 "market_cap": market_cap
             })
-            if len(ordered) >= limit:
-                break
 
-        return ordered
+        if ordered:
+            _FEATURED_CACHE["data"] = ordered
+            _FEATURED_CACHE["ts"] = now_ts
+        return ordered[:limit]
     except Exception as e:
         logger.warning(f"Featured companies lookup warning: {e}")
         return []
@@ -99,6 +123,19 @@ def _query_db_companies(db: Session, query: str, limit: int = 12) -> List[Dict[s
         search_pattern = f"%{q_lower}%"
         stmt = (
             select(Company)
+            .options(
+                load_only(
+                    Company.id,
+                    Company.symbol,
+                    Company.ticker,
+                    Company.company_name,
+                    Company.exchange,
+                    Company.sector,
+                    Company.currency,
+                    Company.data_source,
+                    Company.metadata_json,
+                )
+            )
             .where(
                 or_(
                     func.lower(Company.symbol).like(search_pattern),
@@ -153,7 +190,7 @@ async def _fetch_yahoo_quotes(query: str, limit: int) -> List[Dict[str, Any]]:
     url = f"https://query2.finance.yahoo.com/v1/finance/search?q={query}&quotesCount={limit}&newsCount=0"
     quotes_out = []
     try:
-        async with httpx.AsyncClient(timeout=4.0, headers=headers) as client:
+        async with httpx.AsyncClient(timeout=1.8, headers=headers) as client:
             resp = await client.get(url)
             if resp.status_code == 200:
                 data = resp.json()
@@ -266,16 +303,21 @@ async def search_tickers(
             return _get_featured_companies(db, limit=min(limit, 10))
         return []
 
-    # Run DB query and Yahoo query concurrently
-    tasks = []
+    cache_key = f"{cleaned_query.lower()}:{limit}"
+    now_ts = time.monotonic()
+    cached_entry = _SEARCH_CACHE.get(cache_key)
+    if cached_entry and (now_ts - cached_entry["ts"]) < SEARCH_CACHE_TTL:
+        return cached_entry["data"]
+
+    # Query Neon DB first (~20-50ms) to avoid unnecessary Yahoo HTTP latency
+    results_db: List[Dict[str, Any]] = []
     if db:
-        tasks.append(asyncio.to_thread(_query_db_companies, db, cleaned_query, 12))
-    else:
-        tasks.append(asyncio.sleep(0, result=[]))
+        results_db = await asyncio.to_thread(_query_db_companies, db, cleaned_query, max(12, limit))
 
-    tasks.append(_fetch_yahoo_quotes(cleaned_query, limit))
-
-    results_db, results_yahoo = await asyncio.gather(*tasks)
+    # Only hit Yahoo Search when DB doesn't already cover enough matches
+    results_yahoo: List[Dict[str, Any]] = []
+    if len(results_db) < min(4, limit):
+        results_yahoo = await _fetch_yahoo_quotes(cleaned_query, limit)
 
     # Merge and deduplicate, prioritizing DB results
     all_candidates: List[Dict[str, Any]] = []
@@ -296,4 +338,9 @@ async def search_tickers(
     # Strictly rank exact matches and prefix matches at the very top
     all_candidates.sort(key=lambda it: _calculate_search_rank(it, cleaned_query))
 
-    return all_candidates[:limit]
+    final_res = all_candidates[:limit]
+    if final_res:
+        if len(_SEARCH_CACHE) > 250:
+            _SEARCH_CACHE.clear()
+        _SEARCH_CACHE[cache_key] = {"data": final_res, "ts": now_ts}
+    return final_res

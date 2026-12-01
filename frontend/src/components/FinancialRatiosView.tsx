@@ -14,6 +14,7 @@ import {
   AlertTriangle
 } from 'lucide-react';
 import { API_BASE } from '@/lib/api';
+import { cachedFetchJson, peekCachedJson, invalidateCompanyCache } from '@/lib/dataCache';
 import { PeriodFilterBar, EmptyPeriodSelectionFallback, ALL_YEARS, extractYear, isAnnualPeriod } from './PeriodFilterBar';
 import { 
   formatPercent, 
@@ -69,27 +70,32 @@ export const FinancialRatiosView: React.FC<FinancialRatiosViewProps> = ({
   };
 
   const loadData = async (forceRefresh: boolean = false) => {
+    const sym = ticker || 'ASIANPAINT.NS';
+    const baseUrl = `${API_BASE}/companies/${encodeURIComponent(sym)}/analysis`;
+    const cachedHit = !forceRefresh ? peekCachedJson<any>(baseUrl) : null;
+
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
     }
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
-    const timeoutId = setTimeout(() => {
-      controller.abort();
-    }, 20000);
-
-    setLoading(true);
+    if (forceRefresh) {
+      invalidateCompanyCache(sym);
+      setLoading(true);
+    } else if (!cachedHit) {
+      setLoading(true);
+    } else {
+      setLoading(false);
+    }
     setError(null);
     try {
-      const sym = ticker || 'ASIANPAINT.NS';
-      const res = await fetch(`${API_BASE}/companies/${encodeURIComponent(sym)}/analysis?refresh=${forceRefresh}`, {
-        signal: controller.signal,
-      });
-      if (!res.ok) {
-        throw new Error(`Failed to load ratios: ${res.statusText}`);
-      }
-      const data = await res.json();
+      const fetchUrl = forceRefresh ? `${baseUrl}?refresh=true` : baseUrl;
+      const data = cachedHit ?? (await cachedFetchJson<any>(fetchUrl, {
+        forceRefresh,
+        timeoutMs: 20000,
+      }));
+      if (abortControllerRef.current !== controller) return;
       setCompanyInfo({
         id: data.company_id,
         symbol: data.symbol || sym,
@@ -131,9 +137,10 @@ export const FinancialRatiosView: React.FC<FinancialRatiosViewProps> = ({
         return;
       }
       console.warn('Could not load ratios dataset:', err);
-      setError(err.message || 'Failed to load financial ratios dataset');
+      if (abortControllerRef.current === controller) {
+        setError(err.message || 'Failed to load financial ratios dataset');
+      }
     } finally {
-      clearTimeout(timeoutId);
       if (abortControllerRef.current === controller) {
         setLoading(false);
       }

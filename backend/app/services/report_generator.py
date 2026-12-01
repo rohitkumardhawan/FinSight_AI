@@ -259,7 +259,7 @@ def generate_executive_thesis(
 
             client = genai.Client(
                 api_key=settings.GEMINI_API_KEY,
-                http_options=types.HttpOptions(timeout=6000)
+                http_options=types.HttpOptions(timeout=2500)
             )
 
             prompt = (
@@ -280,7 +280,7 @@ def generate_executive_thesis(
                 f"Paragraph 2 on valuation verdict, DCF sensitivity, and risk profile."
             )
 
-            models_to_try = ["gemini-3.5-flash", "gemini-3.6-flash", "gemini-3.1-flash-lite"]
+            models_to_try = ["gemini-3.8-flash"]
             for model_id in models_to_try:
                 try:
                     resp = client.models.generate_content(
@@ -294,14 +294,15 @@ def generate_executive_thesis(
                     continue
             return None
 
+        effective_timeout = min(timeout_seconds, 3.0)
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         try:
             future = executor.submit(_invoke_gemini)
-            gemini_text = future.result(timeout=min(timeout_seconds, 8.0))
+            gemini_text = future.result(timeout=effective_timeout)
             if gemini_text:
                 return gemini_text
         except concurrent.futures.TimeoutError:
-            logger.warning(f"Gemini executive thesis call timed out after {timeout_seconds}s for {symbol}. Falling back to deterministic thesis.")
+            logger.warning(f"Gemini executive thesis call timed out after {effective_timeout}s for {symbol}. Falling back to deterministic thesis.")
         except Exception as e:
             logger.warning(f"Gemini thesis generation failed for {symbol}: {e}. Falling back to deterministic thesis.")
         finally:

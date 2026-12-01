@@ -15,6 +15,7 @@ from typing import List, Dict, Any, Optional
 import math
 import statistics
 import logging
+import concurrent.futures
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from google import genai
@@ -92,13 +93,13 @@ class RiskIntelligenceResponse(BaseModel):
 
 
 def _get_genai_client() -> Optional[genai.Client]:
-    """Returns an authenticated Google GenAI Client with 3.5s timeout if API key is present."""
+    """Returns an authenticated Google GenAI Client with 2.5s timeout if API key is present."""
     if not settings.GEMINI_API_KEY:
         return None
     try:
         return genai.Client(
             api_key=settings.GEMINI_API_KEY,
-            http_options=types.HttpOptions(timeout=3500)
+            http_options=types.HttpOptions(timeout=2500)
         )
     except Exception as e:
         logger.error(f"Failed to initialize Google GenAI Client in risk engine: {e}")
@@ -508,10 +509,17 @@ def _generate_watchpoints(
                 f"Where SEVERITY must be one of: Low, Moderate, Elevated, High."
             )
 
-            resp = client.models.generate_content(
-                model="gemini-3.5-flash",
-                contents=prompt
-            )
+            executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            try:
+                fut = executor.submit(
+                    lambda: client.models.generate_content(
+                        model="gemini-3.8-flash",
+                        contents=prompt
+                    )
+                )
+                resp = fut.result(timeout=2.5)
+            finally:
+                executor.shutdown(wait=False)
 
             if resp and resp.text:
                 lines = [ln.strip() for ln in (resp.text or "").split("\n") if "|" in ln]
