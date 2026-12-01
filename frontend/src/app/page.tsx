@@ -14,7 +14,7 @@ import { ResearchReportsView } from '@/components/ResearchReportsView';
 import { CompanyCompareView } from '@/components/CompanyCompareView';
 import { VerdictOwnershipView } from '@/components/VerdictOwnershipView';
 import { CsvImportModal } from '@/components/CsvImportModal';
-import { API_BASE, API_BASE_URL } from '@/lib/api';
+import { API_BASE, BACKEND_URL } from '@/lib/api';
 
 function MainDashboardContent() {
   const router = useRouter();
@@ -119,7 +119,7 @@ function MainDashboardContent() {
     // 3. Live Backend FastAPI Health Polling
     async function checkBackend() {
       try {
-        const res = await fetch(`${API_BASE_URL}/health`);
+        const res = await fetch(`${BACKEND_URL}/health`);
         if (!isMounted) return;
         if (res.ok) {
           setBackendConnected(true);

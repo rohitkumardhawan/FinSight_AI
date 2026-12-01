@@ -40,6 +40,8 @@ export const FinancialRatiosView: React.FC<FinancialRatiosViewProps> = ({
     company_name: string;
     currency: string;
     exchange: string;
+    sector?: string | null;
+    industry?: string | null;
     trailing_pe?: number | null;
     market_cap?: number | null;
   }>({
@@ -47,6 +49,8 @@ export const FinancialRatiosView: React.FC<FinancialRatiosViewProps> = ({
     company_name: ticker || 'ASIANPAINT.NS',
     currency: ticker?.endsWith('.NS') ? 'INR' : 'USD',
     exchange: ticker?.endsWith('.NS') ? 'NSE' : 'GLOBAL',
+    sector: null,
+    industry: null,
     trailing_pe: null,
     market_cap: null,
   });
@@ -102,6 +106,8 @@ export const FinancialRatiosView: React.FC<FinancialRatiosViewProps> = ({
         company_name: data.company_name || sym,
         currency: data.currency || (sym.endsWith('.NS') ? 'INR' : 'USD'),
         exchange: normalizeExchange(data.exchange, sym),
+        sector: data.sector || data.quote?.sector || null,
+        industry: data.industry || data.quote?.industry || null,
         trailing_pe: data.quote?.trailing_pe || data.auto_insights?.scenario_insights?.trailing_pe || null,
         market_cap: data.quote?.market_cap || null,
       });
@@ -174,98 +180,152 @@ export const FinancialRatiosView: React.FC<FinancialRatiosViewProps> = ({
     }
   };
 
+  const isBank = useMemo(() => {
+    const sec = String(companyInfo.sector || '').toLowerCase();
+    const ind = String(companyInfo.industry || '').toLowerCase();
+    const sym = String(companyInfo.symbol || '').toUpperCase();
+    if (/financial|bank|insurance|nbfc|credit|capital markets/.test(sec) || /financial|bank|insurance|nbfc|credit|capital markets/.test(ind)) {
+      return true;
+    }
+    return ['HDFCBANK', 'ICICIBANK', 'SBIN', 'AXISBANK', 'KOTAKBANK', 'INDUSINDBK', 'BANKBARODA', 'PNB', 'IDFCFIRSTB', 'FEDERALBNK', 'AUBANK', 'BANDHANBNK', 'BAJFINANCE', 'BAJAJFINSV', 'CHOLAFIN', 'SHRIRAMFIN', 'MUTHOOTFIN'].some((p) => sym.startsWith(p));
+  }, [companyInfo]);
+
+  const finiteOrNull = (val: number | null | undefined): number | null =>
+    val != null && typeof val === 'number' && Number.isFinite(val) ? val : null;
+
   // Helper for computing ratio safely from period record
   const getGrossMargin = (p: any) => {
-    if (p.gross_profit != null && p.revenue) return p.gross_profit / p.revenue;
+    if (isBank) return null;
+    if (p.gross_profit != null && p.revenue && p.revenue > 0) return finiteOrNull(p.gross_profit / p.revenue);
     return null;
   };
 
   const getOperatingMargin = (p: any) => {
-    if (p.opm_pct != null) return p.opm_pct / 100;
-    if (p.operating_income != null && p.revenue) return p.operating_income / p.revenue;
+    if (isBank) return null;
+    if (p.opm_pct != null) return finiteOrNull(p.opm_pct / 100);
+    if (p.operating_income != null && p.revenue && p.revenue > 0) return finiteOrNull(p.operating_income / p.revenue);
     return null;
   };
 
   const getNetMargin = (p: any) => {
-    if (p.net_income != null && p.revenue) return p.net_income / p.revenue;
+    if (p.net_income != null && p.revenue && p.revenue > 0) return finiteOrNull(p.net_income / p.revenue);
     return null;
   };
 
   const getROE = (p: any) => {
     if (p.net_income != null && p.total_equity && p.total_equity !== 0) {
-      return p.net_income / p.total_equity;
+      return finiteOrNull(p.net_income / p.total_equity);
     }
     return null;
   };
 
   const getROA = (p: any) => {
-    if (p.net_income != null && p.total_assets && p.total_assets !== 0) {
-      return p.net_income / p.total_assets;
+    if (p.net_income != null && p.total_assets && p.total_assets > 0) {
+      return finiteOrNull(p.net_income / p.total_assets);
     }
     return null;
   };
 
   const getCurrentRatio = (p: any) => {
-    if (p.current_assets != null && p.current_liabilities && p.current_liabilities !== 0) {
-      return p.current_assets / p.current_liabilities;
+    if (isBank) return null;
+    if (p.current_assets != null && p.current_liabilities && p.current_liabilities > 0) {
+      return finiteOrNull(p.current_assets / p.current_liabilities);
     }
     return null;
   };
 
   const getQuickRatio = (p: any) => {
-    if (p.current_assets != null && p.current_liabilities && p.current_liabilities !== 0) {
+    if (isBank) return null;
+    if (p.current_assets != null && p.current_liabilities && p.current_liabilities > 0) {
       const inv = p.inventory || 0;
-      return (p.current_assets - inv) / p.current_liabilities;
+      return finiteOrNull((p.current_assets - inv) / p.current_liabilities);
     }
     return null;
   };
 
   const getDebtToEquity = (p: any) => {
-    if (p.total_debt != null && p.total_equity && p.total_equity !== 0) {
-      return p.total_debt / p.total_equity;
+    if (p.total_debt != null && p.total_equity && p.total_equity > 0) {
+      return finiteOrNull(p.total_debt / p.total_equity);
+    }
+    return null;
+  };
+
+  const getROCE = (p: any) => {
+    if (isBank) return null;
+    if (p.roce_pct != null) return finiteOrNull(p.roce_pct / 100);
+    const ebit = p.ebit ?? p.operating_income;
+    const capEmployed = p.total_assets != null ? p.total_assets - (p.current_liabilities || 0) : null;
+    if (ebit != null && capEmployed && capEmployed > 0) {
+      return finiteOrNull(ebit / capEmployed);
     }
     return null;
   };
 
   const getROIC = (p: any) => {
-    if (p.roic_pct != null) return p.roic_pct / 100;
+    if (isBank) return null;
+    if (p.roic_pct != null) return finiteOrNull(p.roic_pct / 100);
     const ebit = p.ebit ?? p.operating_income;
-    let capEmployed = null;
-    if (p.total_assets != null && p.current_liabilities != null) {
-      capEmployed = p.total_assets - p.current_liabilities;
-    } else if (p.total_debt != null && p.total_equity != null) {
-      capEmployed = p.total_debt + p.total_equity - (p.cash_and_equivalents || 0);
+    if (ebit == null) return null;
+    const effTax = (p.profit_before_tax && p.profit_before_tax > 0 && p.tax_expense != null && p.tax_expense >= 0)
+      ? Math.min(0.6, p.tax_expense / p.profit_before_tax)
+      : 0.2517;
+    const nopat = ebit * (1 - effTax);
+    let invCap: number | null = null;
+    if (p.total_debt != null && p.total_equity != null) {
+      invCap = p.total_debt + p.total_equity - (p.cash_and_equivalents || 0);
+    } else if (p.total_assets != null && p.current_liabilities != null) {
+      invCap = p.total_assets - p.current_liabilities;
     }
-    if (ebit != null && capEmployed && capEmployed > 0) {
-      return ebit / capEmployed;
+    if (invCap && invCap > 0) {
+      return finiteOrNull(nopat / invCap);
+    }
+    return null;
+  };
+
+  const getInterestCoverage = (p: any) => {
+    if (isBank) return null;
+    const ebit = p.ebit ?? p.operating_income;
+    const ie = p.interest_expense != null ? Math.abs(p.interest_expense) : null;
+    if (ebit != null && ie && ie > 0) {
+      return finiteOrNull(ebit / ie);
     }
     return null;
   };
 
   const getDebtToEbitda = (p: any) => {
-    if (p.debt_to_ebitda != null) return p.debt_to_ebitda;
+    if (isBank) return null;
+    if (p.debt_to_ebitda != null) return finiteOrNull(p.debt_to_ebitda);
     const ebit = p.ebit ?? p.operating_income;
-    const da = p.depreciation_amortization || 0;
-    const ebitda = ebit != null ? ebit + da : null;
+    const da = Math.abs(p.depreciation_amortization || 0);
+    const ebitda = p.ebitda ?? (ebit != null ? ebit + da : null);
     if (p.total_debt != null && ebitda && ebitda > 0) {
-      return p.total_debt / ebitda;
+      return finiteOrNull(p.total_debt / ebitda);
     }
     return null;
   };
 
   const getAssetTurnover = (p: any) => {
-    if (p.asset_turnover != null) return p.asset_turnover;
+    if (p.asset_turnover != null) return finiteOrNull(p.asset_turnover);
     if (p.revenue && p.total_assets && p.total_assets > 0) {
-      return p.revenue / p.total_assets;
+      return finiteOrNull(p.revenue / p.total_assets);
     }
     return null;
   };
 
   const getInventoryTurnover = (p: any) => {
-    if (p.inventory_turnover != null) return p.inventory_turnover;
+    if (isBank) return null;
+    if (p.inventory_turnover != null) return finiteOrNull(p.inventory_turnover);
     const cogs = p.cost_of_revenue ?? (p.revenue && p.gross_profit ? p.revenue - p.gross_profit : null);
     if (cogs && p.inventory && p.inventory > 0) {
-      return cogs / p.inventory;
+      return finiteOrNull(cogs / p.inventory);
+    }
+    return null;
+  };
+
+  const getReceivablesTurnover = (p: any) => {
+    if (isBank) return null;
+    if (p.revenue && p.receivables && p.receivables > 0) {
+      return finiteOrNull(p.revenue / p.receivables);
     }
     return null;
   };
@@ -318,61 +378,68 @@ export const FinancialRatiosView: React.FC<FinancialRatiosViewProps> = ({
     if (isLatestAnnual && companyInfo.market_cap) {
       return companyInfo.market_cap;
     }
+    if (p.share_price && p.shares_outstanding && p.shares_outstanding > 0) {
+      return p.share_price * p.shares_outstanding;
+    }
     if (p.share_price && p.eps && p.eps > 0 && p.net_income && p.net_income > 0) {
       return p.share_price * (p.net_income / p.eps);
     }
     if (p.share_price && p.pe_ratio && p.net_income && p.net_income > 0) {
       return p.pe_ratio * p.net_income;
     }
-    return companyInfo.market_cap;
+    // Never apply today's spot market cap to historical FY2017-FY2025 denominators
+    return null;
   };
 
   const getEvToEbitda = (p: any) => {
-    if (p.ev_to_ebitda != null) return p.ev_to_ebitda;
+    if (isBank) return null;
+    if (p.ev_to_ebitda != null) return finiteOrNull(p.ev_to_ebitda);
     const ebit = p.ebit ?? p.operating_income;
-    const da = p.depreciation_amortization || 0;
-    const ebitda = ebit != null ? ebit + da : null;
+    const da = Math.abs(p.depreciation_amortization || 0);
+    const ebitda = p.ebitda ?? (ebit != null ? ebit + da : null);
     const mcap = getPeriodMarketCap(p);
     if (mcap && ebitda && ebitda > 0) {
       const ev = mcap + (p.total_debt || 0) - (p.cash_and_equivalents || 0);
-      return ev / ebitda;
+      return finiteOrNull(ev / ebitda);
     }
     return null;
   };
 
   const getEvToRevenue = (p: any) => {
-    if (p.ev_to_revenue != null) return p.ev_to_revenue;
+    if (isBank) return null;
+    if (p.ev_to_revenue != null) return finiteOrNull(p.ev_to_revenue);
     const mcap = getPeriodMarketCap(p);
     if (mcap && p.revenue && p.revenue > 0) {
       const ev = mcap + (p.total_debt || 0) - (p.cash_and_equivalents || 0);
-      return ev / p.revenue;
+      return finiteOrNull(ev / p.revenue);
     }
     return null;
   };
 
   const getPriceToBook = (p: any) => {
-    if (p.price_to_book != null) return p.price_to_book;
+    if (p.price_to_book != null) return finiteOrNull(p.price_to_book);
     const mcap = getPeriodMarketCap(p);
     if (mcap && p.total_equity && p.total_equity > 0) {
-      return mcap / p.total_equity;
+      return finiteOrNull(mcap / p.total_equity);
     }
     return null;
   };
 
   const getPriceToSales = (p: any) => {
-    if (p.price_to_sales != null) return p.price_to_sales;
+    if (p.price_to_sales != null) return finiteOrNull(p.price_to_sales);
     const mcap = getPeriodMarketCap(p);
     if (mcap && p.revenue && p.revenue > 0) {
-      return mcap / p.revenue;
+      return finiteOrNull(mcap / p.revenue);
     }
     return null;
   };
 
   const getFcfYield = (p: any) => {
-    if (p.fcf_yield_pct != null) return p.fcf_yield_pct / 100;
+    if (isBank) return null;
+    if (p.fcf_yield_pct != null) return finiteOrNull(p.fcf_yield_pct / 100);
     const mcap = getPeriodMarketCap(p);
     if (p.free_cash_flow != null && mcap && mcap > 0) {
-      return p.free_cash_flow / mcap;
+      return finiteOrNull(p.free_cash_flow / mcap);
     }
     return null;
   };
@@ -596,7 +663,6 @@ export const FinancialRatiosView: React.FC<FinancialRatiosViewProps> = ({
                     <span className="text-gold-accent text-xs">
                       {p.fiscal_period || `FY${p.fiscal_year}`}
                     </span>
-                    <div className="text-[10px] text-slate-500 font-normal">{p.fiscal_year}</div>
                   </th>
                 ))}
               </tr>
@@ -669,8 +735,19 @@ export const FinancialRatiosView: React.FC<FinancialRatiosViewProps> = ({
               </tr>
               <tr className="hover:bg-navy-800/30">
                 <td className="py-3 px-4 font-medium text-slate-300 sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06]">
-                  Return on Capital Employed (ROCE / ROIC)
-                  <div className="text-[10px] text-slate-500 font-mono">EBIT / (Total Assets - Current Liabilities)</div>
+                  Return on Capital Employed (ROCE)
+                  <div className="text-[10px] text-slate-500 font-mono">{isBank ? 'N/A (Bank / Financial Sector)' : 'Pre-tax EBIT / (Total Assets - Current Liabilities)'}</div>
+                </td>
+                {activePeriods.map((p, idx) => (
+                  <td key={idx} className="py-3 px-4 text-right font-mono text-gold-300 font-semibold">
+                    {formatPercent(getROCE(p))}
+                  </td>
+                ))}
+              </tr>
+              <tr className="hover:bg-navy-800/30">
+                <td className="py-3 px-4 font-medium text-slate-300 sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06]">
+                  Return on Invested Capital (ROIC)
+                  <div className="text-[10px] text-slate-500 font-mono">{isBank ? 'N/A (Bank / Financial Sector)' : 'Post-tax NOPAT / Invested Capital'}</div>
                 </td>
                 {activePeriods.map((p, idx) => (
                   <td key={idx} className="py-3 px-4 text-right font-mono text-gold-300 font-semibold">
@@ -734,11 +811,22 @@ export const FinancialRatiosView: React.FC<FinancialRatiosViewProps> = ({
               <tr className="hover:bg-navy-800/30">
                 <td className="py-3 px-4 font-medium text-slate-300 sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06]">
                   Debt / EBITDA
-                  <div className="text-[10px] text-slate-500 font-mono">Total Debt / EBITDA</div>
+                  <div className="text-[10px] text-slate-500 font-mono">{isBank ? 'N/A (Bank / Financial Sector)' : 'Total Debt / EBITDA'}</div>
                 </td>
                 {activePeriods.map((p, idx) => (
                   <td key={idx} className="py-3 px-4 text-right font-mono text-slate-200">
                     {formatMultiple(getDebtToEbitda(p))}
+                  </td>
+                ))}
+              </tr>
+              <tr className="hover:bg-navy-800/30">
+                <td className="py-3 px-4 font-medium text-slate-300 sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06]">
+                  Interest Coverage Ratio
+                  <div className="text-[10px] text-slate-500 font-mono">{isBank ? 'N/A (Deposits are Banking Cost of Funds)' : 'Operating Profit (EBIT) / Interest Expense'}</div>
+                </td>
+                {activePeriods.map((p, idx) => (
+                  <td key={idx} className="py-3 px-4 text-right font-mono text-slate-200">
+                    {formatMultiple(getInterestCoverage(p))}
                   </td>
                 ))}
               </tr>
@@ -766,11 +854,22 @@ export const FinancialRatiosView: React.FC<FinancialRatiosViewProps> = ({
               <tr className="hover:bg-navy-800/30">
                 <td className="py-3 px-4 font-medium text-slate-300 sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06]">
                   Inventory Turnover
-                  <div className="text-[10px] text-slate-500 font-mono">Cost of Goods Sold / Inventory</div>
+                  <div className="text-[10px] text-slate-500 font-mono">{isBank ? 'N/A (Non-Inventory Financial)' : 'Cost of Goods Sold / Inventory'}</div>
                 </td>
                 {activePeriods.map((p, idx) => (
                   <td key={idx} className="py-3 px-4 text-right font-mono text-slate-200">
                     {formatMultiple(getInventoryTurnover(p))}
+                  </td>
+                ))}
+              </tr>
+              <tr className="hover:bg-navy-800/30">
+                <td className="py-3 px-4 font-medium text-slate-300 sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06]">
+                  Receivables Turnover
+                  <div className="text-[10px] text-slate-500 font-mono">{isBank ? 'N/A (Banking Loan Book)' : 'Revenue / Trade Receivables'}</div>
+                </td>
+                {activePeriods.map((p, idx) => (
+                  <td key={idx} className="py-3 px-4 text-right font-mono text-slate-200">
+                    {formatMultiple(getReceivablesTurnover(p))}
                   </td>
                 ))}
               </tr>

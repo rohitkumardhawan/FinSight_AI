@@ -483,6 +483,23 @@ export const FinancialStatementsView: React.FC<FinancialStatementsViewProps> = (
       highlight: 'emerald',
       showGrowth: true,
     },
+    {
+      label: 'Minority / Non-Controlling Interest',
+      getValue: (s) => s.minority_interest,
+      getBase: (s) => s.total_assets,
+      indent: true,
+      isSubrow: true,
+    },
+    {
+      label: '= Total Liabilities & Equity',
+      getValue: (s) =>
+        s.total_liabilities != null && s.total_equity != null
+          ? s.total_liabilities + s.total_equity + (s.minority_interest || 0)
+          : null,
+      getBase: (s) => s.total_assets,
+      isBold: true,
+      highlight: 'cyan',
+    },
     // DCF Memo Rows
     {
       label: 'Net Debt (Total Debt - Cash)',
@@ -1040,7 +1057,7 @@ export const FinancialStatementsView: React.FC<FinancialStatementsViewProps> = (
             <table className="w-full text-left">
               <thead className="bg-[#0C0E14] text-slate-400 text-[11px] font-mono uppercase tracking-wider border-b border-white/[0.06]">
                 <tr>
-                  <th className="py-2.5 px-4 font-semibold text-slate-300 min-w-[280px] sticky left-0 bg-[#0C0E14] z-20 border-r border-white/[0.06]">
+                  <th className="py-2.5 px-2.5 sm:px-4 font-semibold text-slate-300 min-w-[148px] sm:min-w-[260px] max-w-[168px] sm:max-w-none sticky left-0 bg-[#0C0E14] z-20 border-r border-white/[0.06]">
                     Financial Line Item {viewMode === 'common_size' ? '(% Common-Size)' : `(${unitLabel})`}
                   </th>
                   {filteredPeriods.map((stmt, idx) => (
@@ -1048,9 +1065,6 @@ export const FinancialStatementsView: React.FC<FinancialStatementsViewProps> = (
                       <div className="flex flex-col items-end">
                         <span className="text-sky-400 text-xs font-mono">
                           {stmt.fiscal_period || `FY${stmt.fiscal_year}`}
-                        </span>
-                        <span className="text-[10px] text-slate-500 font-normal font-mono">
-                          {stmt.fiscal_year}
                         </span>
                       </div>
                     </th>

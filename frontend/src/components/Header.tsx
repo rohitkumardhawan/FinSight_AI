@@ -237,12 +237,12 @@ export const Header: React.FC<HeaderProps> = ({
   return (
     <div className="sticky top-0 z-30 flex flex-col w-full">
       {/* TIER 1: Slim Institutional Market Tape (h-8, bg-[#06080B], border-b border-white/[0.06]) */}
-      <div className="h-8 bg-[#06080B] border-b border-white/[0.06] px-4 sm:px-6 flex items-center justify-between text-xs select-none">
-        <div className="flex items-center gap-4 sm:gap-6 overflow-x-auto no-scrollbar py-0.5">
+      <div className="h-8 bg-[#06080B] border-b border-white/[0.06] px-2.5 sm:px-6 flex items-center justify-between text-xs select-none">
+        <div className="flex items-center gap-2.5 sm:gap-6 overflow-x-auto no-scrollbar py-0.5 pr-2">
           {marketIndices.map((idx) => {
             const isPos = idx.change_pct >= 0;
             return (
-              <div key={idx.symbol} className="flex items-center gap-2 whitespace-nowrap text-[11px]">
+              <div key={idx.symbol} className="flex items-center gap-1.5 sm:gap-2 whitespace-nowrap text-[10px] sm:text-[11px] flex-shrink-0">
                 <span className="text-slate-400 font-medium tracking-tight">{idx.name}</span>
                 <span className="font-mono text-slate-200 tabular-nums">
                   {idx.price.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
@@ -324,8 +324,8 @@ export const Header: React.FC<HeaderProps> = ({
                     searchInputRef.current?.blur();
                   }
                 }}
-                placeholder="Search any of 2,000+ Indian NSE companies (e.g., RELIANCE, TCS, ZOMATO, M&M)..."
-                className="w-full bg-[#11141B] border border-white/[0.08] hover:border-white/[0.14] focus:border-sky-500/60 focus:ring-1 focus:ring-sky-500/30 rounded-lg pl-9 pr-14 py-2 text-xs text-white placeholder-slate-500 transition-all font-sans"
+                placeholder="Search NSE companies (RELIANCE, TCS, HDFC)..."
+                className="w-full bg-[#11141B] border border-white/[0.08] hover:border-white/[0.14] focus:border-sky-500/60 focus:ring-1 focus:ring-sky-500/30 rounded-lg pl-8 sm:pl-9 pr-8 sm:pr-14 py-2 text-xs text-white placeholder-slate-500 truncate transition-all font-sans"
               />
 
               {/* Right Shortcut Badge / Loader */}

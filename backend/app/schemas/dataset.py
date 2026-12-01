@@ -61,6 +61,7 @@ class FinancialPeriodRecord(BaseModel):
     trade_payables: Optional[float] = None
     total_debt: Optional[float] = None
     other_liabilities: Optional[float] = None
+    minority_interest: Optional[float] = None
     total_equity: Optional[float] = None
     net_debt: Optional[float] = None
     net_working_capital: Optional[float] = None

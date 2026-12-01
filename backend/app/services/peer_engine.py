@@ -7,6 +7,7 @@ including the official Sector Median benchmark row.
 """
 
 from typing import Dict, Any, List, Optional, Tuple
+import math
 import statistics
 import logging
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
@@ -18,6 +19,13 @@ from app.models.company import Company
 from app.models.dataset import FinancialPeriod
 from app.financial.metrics import calculate_net_debt, calculate_ev_to_ebitda
 from app.core.sanitizer import sanitize_floats
+from app.services.sector_taxonomy import (
+    get_flagship_peers_for,
+    is_generic_label,
+    resolve_company_display_name,
+    resolve_peer_subgroup,
+    resolve_sector_and_industry,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +88,11 @@ def _fetch_yfinance_peer_info(symbol: str) -> Dict[str, Any]:
             "ev_to_ebitda": round(float(ev_to_ebitda), 2) if ev_to_ebitda is not None else None,
             "ebitda_margin_pct": round(float(ebitda_m) * 100, 2) if ebitda_m is not None else None,
             "price_to_book": round(float(pb), 2) if pb is not None else None,
+            "total_debt": round(float(tot_debt_yf), 2) if tot_debt_yf is not None else None,
+            "net_debt": round(float(calculate_net_debt(tot_debt_yf, tot_cash_yf)), 2) if (tot_debt_yf is not None or tot_cash_yf is not None) else None,
+            "revenue": round(float(info.get("totalRevenue")), 2) if info.get("totalRevenue") is not None else None,
+            "ebitda": round(float(yf_ebitda), 2) if yf_ebitda is not None else None,
+            "beta": round(float(info.get("beta")), 3) if info.get("beta") is not None else None,
         }
     except Exception as e:
         logger.debug(f"yfinance fetch error for {symbol}: {e}")
@@ -94,10 +107,10 @@ def _extract_metrics_for_company(company: Company, periods: List[FinancialPeriod
     cached = meta.get("peer_metrics")
 
     now_ts = datetime.now(timezone.utc).timestamp()
-    if cached and (now_ts - cached.get("_cached_at", 0)) < 3600 and cached.get("ev_to_ebitda") is not None:
+    if cached and (now_ts - cached.get("_cached_at", 0)) < 3600 and cached.get("ev_to_ebitda") is not None and "revenue" in cached:
         return {
             "symbol": symbol,
-            "name": company.company_name or symbol,
+            "name": resolve_company_display_name(symbol, company.company_name),
             "price": cached.get("price"),
             "market_cap": cached.get("market_cap"),
             "pe_ratio": cached.get("pe_ratio"),
@@ -108,6 +121,11 @@ def _extract_metrics_for_company(company: Company, periods: List[FinancialPeriod
             "ev_to_ebitda": cached.get("ev_to_ebitda"),
             "ebitda_margin_pct": cached.get("ebitda_margin_pct"),
             "price_to_book": cached.get("price_to_book"),
+            "total_debt": cached.get("total_debt"),
+            "net_debt": cached.get("net_debt"),
+            "revenue": cached.get("revenue"),
+            "ebitda": cached.get("ebitda"),
+            "beta": cached.get("beta"),
             "currency": company.currency or ("INR" if symbol.endswith(".NS") else "USD")
         }
 
@@ -121,6 +139,11 @@ def _extract_metrics_for_company(company: Company, periods: List[FinancialPeriod
     ev_to_ebitda = quote.get("enterpriseToEbitda")
     ebitda_margin_pct = (quote.get("ebitdaMargins") * 100) if quote.get("ebitdaMargins") is not None else None
     price_to_book = quote.get("priceToBook")
+    total_debt_val = quote.get("totalDebt")
+    net_debt_val = None
+    revenue_val = None
+    ebitda_val = quote.get("ebitda")
+    beta_val = quote.get("beta")
 
     if periods:
         latest = periods[-1]
@@ -155,6 +178,9 @@ def _extract_metrics_for_company(company: Company, periods: List[FinancialPeriod
                 pass
 
         # EBITDA and Valuation Multiples from period
+        revenue_val = lp.get("revenue")
+        if lp.get("total_debt") is not None:
+            total_debt_val = lp.get("total_debt")
         ebitda_val = lp.get("ebitda")
         if ebitda_val is None and (lp.get("operating_income") is not None or lp.get("ebit") is not None):
             op = lp.get("operating_income") if lp.get("operating_income") is not None else lp.get("ebit")
@@ -168,6 +194,8 @@ def _extract_metrics_for_company(company: Company, periods: List[FinancialPeriod
 
         # Compute unified Net Debt and EV/EBITDA via shared helper
         nd_calc = calculate_net_debt(lp.get("total_debt"), lp.get("cash_and_equivalents"))
+        if nd_calc is not None:
+            net_debt_val = nd_calc
         computed_ev_to_ebitda = calculate_ev_to_ebitda(market_cap, nd_calc, ebitda_val)
         if computed_ev_to_ebitda is not None:
             ev_to_ebitda = computed_ev_to_ebitda
@@ -190,7 +218,7 @@ def _extract_metrics_for_company(company: Company, periods: List[FinancialPeriod
 
     return {
         "symbol": symbol,
-        "name": company.company_name or symbol,
+        "name": resolve_company_display_name(symbol, company.company_name),
         "price": round(float(price), 2) if price is not None else None,
         "market_cap": round(float(market_cap), 2) if market_cap is not None else None,
         "pe_ratio": round(float(pe_ratio), 2) if pe_ratio is not None else None,
@@ -201,32 +229,36 @@ def _extract_metrics_for_company(company: Company, periods: List[FinancialPeriod
         "ev_to_ebitda": round(float(ev_to_ebitda), 2) if ev_to_ebitda is not None else None,
         "ebitda_margin_pct": round(float(ebitda_margin_pct), 2) if ebitda_margin_pct is not None else None,
         "price_to_book": round(float(price_to_book), 2) if price_to_book is not None else None,
+        "total_debt": round(float(total_debt_val), 2) if total_debt_val is not None else None,
+        "net_debt": round(float(net_debt_val), 2) if net_debt_val is not None else None,
+        "revenue": round(float(revenue_val), 2) if revenue_val is not None else None,
+        "ebitda": round(float(ebitda_val), 2) if ebitda_val is not None else None,
+        "beta": round(float(beta_val), 3) if beta_val is not None else None,
         "currency": company.currency or ("INR" if symbol.endswith(".NS") else "USD")
     }
 
 
-def _is_sub_industry_match(target_ind: str, cand_ind: str, target_sym: str, cand_sym: str, cand_name: str) -> bool:
-    """Checks granular sub-industry match (e.g. Asset Management/Wealth or Paints/Specialty Chemicals)."""
-    t_ind = (target_ind or "").lower()
-    c_ind = (cand_ind or "").lower()
-    c_name = (cand_name or "").lower()
+def _is_sub_industry_match(
+    target_ind: str,
+    cand_ind: str,
+    target_sym: str,
+    cand_sym: str,
+    cand_name: str,
+    target_sec: str = "",
+    cand_sec: str = "",
+    target_name: str = "",
+) -> bool:
+    """Checks granular sub-industry match across Banks, IT, Energy, Materials, Wealth/AMC, etc."""
+    t_ind = (target_ind or "").strip().lower()
+    c_ind = (cand_ind or "").strip().lower()
 
-    if t_ind and c_ind and t_ind == c_ind and t_ind != "general":
+    if t_ind and c_ind and t_ind == c_ind and not is_generic_label(t_ind):
         return True
 
-    # Asset Management / Wealth matching (e.g. 360ONE, HDFCAMC, ANANDRATHI, ABSLAMC)
-    if any(k in t_ind for k in ["asset management", "wealth", "amc"]) or "360ONE" in target_sym:
-        if any(k in c_ind for k in ["asset management", "wealth", "amc"]) or any(k in c_name for k in ["asset management", "wealth", "amc"]):
-            return True
-        if any(s in cand_sym for s in ["HDFCAMC", "ABSLAMC", "ANANDRATHI", "ICICIAMC", "NAM-INDIA", "MOTILALOFS", "UTIAMC"]):
-            return True
-
-    # Paints / Coatings / Specialty Chemicals matching (e.g. ASIANPAINT, BERGEPAINT, KANSAINER)
-    if any(k in t_ind for k in ["paint", "coating", "specialty chemical"]) or "PAINT" in target_sym:
-        if any(k in c_ind for k in ["paint", "coating", "specialty chemical"]) or any(k in c_name for k in ["paint", "coating"]):
-            return True
-        if any(s in cand_sym for s in ["BERGEPAINT", "KANSAINER", "AKZOINDIA", "INDIGOPNTS", "PIDILITIND", "GRASIM"]):
-            return True
+    target_grp = resolve_peer_subgroup(target_sym, target_sec, target_ind, target_name)
+    cand_grp = resolve_peer_subgroup(cand_sym, cand_sec, cand_ind, cand_name)
+    if target_grp and cand_grp and target_grp == cand_grp:
+        return True
 
     return False
 
@@ -262,54 +294,85 @@ def get_sector_peers(symbol: str, db: Session) -> Dict[str, Any]:
     ).first()
 
     if not target_orm:
-        from app.services.auto_fetcher import fetch_company_data
+        from app.services.auto_fetcher import fetch_company_data, TickerNotFoundError
         try:
             ds = fetch_company_data(clean_sym)
+            resolved_name = resolve_company_display_name(clean_sym, ds.company_name)
+            resolved_sector, resolved_industry = resolve_sector_and_industry(
+                clean_sym,
+                company_name=resolved_name,
+                sector=ds.raw_metadata.get("sector"),
+                industry=ds.raw_metadata.get("industry"),
+            )
             target_orm = Company(
                 symbol=clean_sym,
                 ticker=clean_sym,
-                company_name=ds.company_name,
+                company_name=resolved_name,
                 exchange=ds.raw_metadata.get("exchange"),
                 currency=ds.raw_metadata.get("currency", "INR" if clean_sym.endswith(".NS") else "USD"),
-                sector=ds.raw_metadata.get("sector") or ("Basic Materials" if "ASIANPAINT" in clean_sym else "General"),
-                industry=ds.raw_metadata.get("industry") or ("Specialty Chemicals" if "ASIANPAINT" in clean_sym else "General"),
+                sector=resolved_sector,
+                industry=resolved_industry,
                 metadata_json={"quote": ds.raw_metadata}
             )
             db.add(target_orm)
             db.commit()
             db.refresh(target_orm)
+        except TickerNotFoundError:
+            raise
         except Exception as e:
-            logger.warning(f"Failed to auto-fetch company for peer lookup: {e}")
-            target_orm = Company(
-                symbol=clean_sym,
-                ticker=clean_sym,
-                company_name=clean_sym,
-                currency="INR" if clean_sym.endswith(".NS") else "USD",
-                sector="Basic Materials" if "ASIANPAINT" in clean_sym else "General",
-                industry="Specialty Chemicals" if "ASIANPAINT" in clean_sym else "General"
-            )
+            logger.warning(f"Failed to auto-fetch company for peer lookup ({clean_sym}): {e}")
+            raise TickerNotFoundError(f"Company with symbol '{clean_sym}' not found or unreachable.")
 
-    # 2. Determine Sector, Industry and Currency
+    # 2. Determine Sector, Industry and Currency (hydrate generic rows cleanly)
     target_currency = (target_orm.currency or ("INR" if clean_sym.endswith(".NS") else "USD")).strip().upper()
     target_meta = target_orm.metadata_json or {}
     target_quote = target_meta.get("quote", {})
     target_pm = target_meta.get("peer_metrics", {})
 
-    if "ASIANPAINT" in clean_sym:
-        if target_orm.sector != "Basic Materials" or target_orm.industry != "Specialty Chemicals":
-            target_orm.sector = "Basic Materials"
-            target_orm.industry = "Specialty Chemicals"
-            if target_orm.company_name == "ASIANPAINT.NS":
-                target_orm.company_name = "Asian Paints Limited"
-            db.commit()
-    elif "360ONE" in clean_sym:
-        if target_orm.sector != "Financial Services" or target_orm.industry != "Asset Management":
-            target_orm.sector = "Financial Services"
-            target_orm.industry = "Asset Management"
-            db.commit()
+    resolved_name = resolve_company_display_name(clean_sym, target_orm.company_name)
+    raw_sector = None if is_generic_label(target_quote.get("sector")) else target_quote.get("sector")
+    if not raw_sector and not is_generic_label(target_orm.sector):
+        raw_sector = target_orm.sector
+    raw_industry = None if is_generic_label(target_quote.get("industry")) else target_quote.get("industry")
+    if not raw_industry and not is_generic_label(target_orm.industry):
+        raw_industry = target_orm.industry
 
-    sector = target_quote.get("sector") or target_orm.sector or "General"
-    industry = target_quote.get("industry") or target_orm.industry or "General"
+    sector, industry = resolve_sector_and_industry(
+        clean_sym,
+        company_name=resolved_name,
+        sector=raw_sector,
+        industry=raw_industry,
+    )
+
+    if is_generic_label(sector) or is_generic_label(industry):
+        try:
+            t_info = yf.Ticker(clean_sym).info or {}
+            sector, industry = resolve_sector_and_industry(
+                clean_sym,
+                company_name=t_info.get("longName") or t_info.get("shortName") or resolved_name,
+                sector=t_info.get("sector") or raw_sector,
+                industry=t_info.get("industry") or raw_industry,
+            )
+            if is_generic_label(target_orm.company_name) or (target_orm.company_name or "").strip().upper() == clean_sym:
+                resolved_name = resolve_company_display_name(clean_sym, t_info.get("longName") or t_info.get("shortName"))
+        except Exception:
+            pass
+
+    orm_dirty = False
+    if resolved_name and resolved_name != target_orm.company_name:
+        target_orm.company_name = resolved_name
+        orm_dirty = True
+    if not is_generic_label(sector) and sector != target_orm.sector:
+        target_orm.sector = sector
+        orm_dirty = True
+    if not is_generic_label(industry) and industry != target_orm.industry:
+        target_orm.industry = industry
+        orm_dirty = True
+    if orm_dirty:
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
 
     target_mcap = target_pm.get("market_cap") or target_quote.get("market_cap") or target_quote.get("marketCap")
     if not target_mcap:
@@ -320,85 +383,78 @@ def get_sector_peers(symbol: str, db: Session) -> Dict[str, Any]:
         except Exception:
             pass
 
-    # 3. Seed domain-specific flagship peers if missing from DB
-    if ("ASIANPAINT" in clean_sym or "PAINT" in clean_sym):
-        for candidate_sym in ["BERGEPAINT.NS", "KANSAINER.NS", "PIDILITIND.NS", "GRASIM.NS", "INDIGOPNTS.NS"]:
-            if candidate_sym == clean_sym:
-                continue
-            cand_comp = db.query(Company).filter(func.upper(Company.symbol) == candidate_sym).first()
-            if not cand_comp:
+    # 3. Hydrate existing flagship peers in DB immediately and seed missing peers only when DB lacks sector coverage
+    flagship_peers = get_flagship_peers_for(
+        clean_sym,
+        sector=sector,
+        industry=industry,
+        company_name=resolved_name,
+        currency=target_currency,
+    )
+    if flagship_peers:
+        existing_flagships = {
+            (c.symbol or c.ticker or "").upper(): c
+            for c in db.query(Company).filter(
+                func.upper(Company.symbol).in_(flagship_peers)
+            ).all()
+        }
+        for candidate_sym, cand_comp in existing_flagships.items():
+            c_name = resolve_company_display_name(candidate_sym, cand_comp.company_name)
+            c_sec, c_ind = resolve_sector_and_industry(
+                candidate_sym,
+                company_name=c_name,
+                sector=cand_comp.sector,
+                industry=cand_comp.industry,
+            )
+            if c_sec != cand_comp.sector or c_ind != cand_comp.industry or c_name != cand_comp.company_name:
+                cand_comp.sector = c_sec
+                cand_comp.industry = c_ind
+                cand_comp.company_name = c_name
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
+
+        missing_flagships = [s for s in flagship_peers if s.upper() not in existing_flagships]
+        if missing_flagships and len(existing_flagships) < 3:
+            needed = max(0, 3 - len(existing_flagships))
+            to_seed = missing_flagships[:needed]
+            try:
+                from app.services.auto_fetcher import fetch_company_data
+                seeded_datasets = []
+                seed_exec = ThreadPoolExecutor(max_workers=min(len(to_seed), 3))
                 try:
-                    from app.services.auto_fetcher import fetch_company_data
-                    ds = fetch_company_data(candidate_sym)
-                    cand_comp = Company(
+                    futs = {seed_exec.submit(fetch_company_data, sym): sym for sym in to_seed}
+                    for fut, sym in futs.items():
+                        try:
+                            seeded_datasets.append((sym, fut.result(timeout=6.0)))
+                        except Exception as e:
+                            logger.debug(f"Could not seed peer {sym}: {e}")
+                finally:
+                    seed_exec.shutdown(wait=False)
+
+                for candidate_sym, ds in seeded_datasets:
+                    c_name = resolve_company_display_name(candidate_sym, ds.company_name)
+                    c_sec, c_ind = resolve_sector_and_industry(
+                        candidate_sym,
+                        company_name=c_name,
+                        sector=ds.raw_metadata.get("sector"),
+                        industry=ds.raw_metadata.get("industry"),
+                    )
+                    db.add(Company(
                         symbol=candidate_sym,
                         ticker=candidate_sym,
-                        company_name=ds.company_name,
-                        exchange="NSE",
-                        currency="INR",
-                        sector="Basic Materials",
-                        industry="Specialty Chemicals",
-                        metadata_json={"quote": ds.raw_metadata}
-                    )
-                    db.add(cand_comp)
-                    db.commit()
-                except Exception as e:
-                    logger.debug(f"Could not seed peer {candidate_sym}: {e}")
-            elif cand_comp.sector != "Basic Materials" or cand_comp.industry != "Specialty Chemicals":
-                cand_comp.sector = "Basic Materials"
-                cand_comp.industry = "Specialty Chemicals"
+                        company_name=c_name,
+                        exchange=ds.raw_metadata.get("exchange", "NSE" if target_currency == "INR" else "NASDAQ"),
+                        currency=target_currency,
+                        sector=c_sec,
+                        industry=c_ind,
+                        metadata_json={"quote": ds.raw_metadata},
+                    ))
                 db.commit()
-
-    if ("360ONE" in clean_sym or "WEALTH" in clean_sym or "AMC" in clean_sym or industry == "Asset Management"):
-        for candidate_sym in ["HDFCAMC.NS", "ANANDRATHI.NS", "ABSLAMC.NS", "NAM-INDIA.NS", "MOTILALOFS.NS", "ICICIAMC.NS"]:
-            if candidate_sym == clean_sym:
-                continue
-            cand_comp = db.query(Company).filter(func.upper(Company.symbol) == candidate_sym).first()
-            if not cand_comp:
-                try:
-                    from app.services.auto_fetcher import fetch_company_data
-                    ds = fetch_company_data(candidate_sym)
-                    cand_comp = Company(
-                        symbol=candidate_sym,
-                        ticker=candidate_sym,
-                        company_name=ds.company_name,
-                        exchange="NSE",
-                        currency="INR",
-                        sector="Financial Services",
-                        industry="Asset Management",
-                        metadata_json={"quote": ds.raw_metadata}
-                    )
-                    db.add(cand_comp)
-                    db.commit()
-                except Exception as e:
-                    logger.debug(f"Could not seed peer {candidate_sym}: {e}")
-
-    if target_currency == "USD":
-        for candidate_sym in ["MSFT", "GOOGL", "NVDA", "AMZN", "META"]:
-            if candidate_sym == clean_sym:
-                continue
-            cand_comp = db.query(Company).filter(
-                func.upper(Company.symbol) == candidate_sym,
-                func.upper(Company.currency) == "USD"
-            ).first()
-            if not cand_comp:
-                try:
-                    from app.services.auto_fetcher import fetch_company_data
-                    ds = fetch_company_data(candidate_sym)
-                    cand_comp = Company(
-                        symbol=candidate_sym,
-                        ticker=candidate_sym,
-                        company_name=ds.company_name,
-                        exchange=ds.raw_metadata.get("exchange", "NASDAQ"),
-                        currency="USD",
-                        sector=ds.raw_metadata.get("sector", "Technology"),
-                        industry=ds.raw_metadata.get("industry", "Consumer Electronics"),
-                        metadata_json={"quote": ds.raw_metadata}
-                    )
-                    db.add(cand_comp)
-                    db.commit()
-                except Exception as e:
-                    logger.debug(f"Could not seed USD peer {candidate_sym}: {e}")
+            except Exception as seed_err:
+                db.rollback()
+                logger.debug(f"Flagship seed batch skipped for {clean_sym}: {seed_err}")
 
     # 4. Query top candidate peers within exact same currency without pulling all 2,000+ rows
     candidate_cols = load_only(
@@ -420,14 +476,12 @@ def get_sector_peers(symbol: str, db: Session) -> Dict[str, Any]:
     ]
 
     sector_or_clauses = []
-    if sector and sector.lower() != "general":
+    if not is_generic_label(sector):
         sector_or_clauses.append(func.lower(Company.sector).like(f"%{sector.lower()}%"))
-    if industry and industry.lower() != "general":
+    if not is_generic_label(industry):
         sector_or_clauses.append(func.lower(Company.industry).like(f"%{industry.lower()}%"))
-    if "PAINT" in clean_sym or "ASIANPAINT" in clean_sym:
-        sector_or_clauses.append(Company.symbol.in_(["BERGEPAINT.NS", "KANSAINER.NS", "PIDILITIND.NS", "GRASIM.NS", "INDIGOPNTS.NS", "AKZOINDIA.NS"]))
-    if "360ONE" in clean_sym or "asset management" in industry.lower() or "wealth" in industry.lower():
-        sector_or_clauses.append(Company.symbol.in_(["HDFCAMC.NS", "ANANDRATHI.NS", "ABSLAMC.NS", "NAM-INDIA.NS", "MOTILALOFS.NS", "ICICIAMC.NS"]))
+    if flagship_peers:
+        sector_or_clauses.append(func.upper(Company.symbol).in_(flagship_peers))
 
     all_candidates: List[Company] = []
     if sector_or_clauses:
@@ -439,22 +493,18 @@ def get_sector_peers(symbol: str, db: Session) -> Dict[str, Any]:
             .all()
         )
 
-    if len(all_candidates) < 10:
-        existing_ids = {c.id for c in all_candidates}
+    # Only fall back outside sector if NO sector/sub-industry peers exist at all
+    if not all_candidates:
         fallback_cands = (
             db.query(Company)
             .options(candidate_cols)
             .filter(*base_filter, Company.metadata_json.isnot(None))
-            .limit(60)
+            .limit(40)
             .all()
         )
-        for fc in fallback_cands:
-            if fc.id not in existing_ids:
-                all_candidates.append(fc)
-                existing_ids.add(fc.id)
+        all_candidates.extend(fallback_cands)
 
-    if len(all_candidates) < 5:
-        existing_ids = {c.id for c in all_candidates}
+    if not all_candidates:
         broad_cands = (
             db.query(Company)
             .options(candidate_cols)
@@ -462,49 +512,61 @@ def get_sector_peers(symbol: str, db: Session) -> Dict[str, Any]:
             .limit(40)
             .all()
         )
-        for bc in broad_cands:
-            if bc.id not in existing_ids:
-                all_candidates.append(bc)
-                existing_ids.add(bc.id)
+        all_candidates.extend(broad_cands)
 
     # Priority Ranking Function
     def _rank_candidate(c: Company) -> Tuple[int, int, float]:
         sym = (c.symbol or c.ticker or "").upper()
-        name = c.company_name or ""
+        name = resolve_company_display_name(sym, c.company_name)
         c_meta = c.metadata_json or {}
         c_quote = c_meta.get("quote", {})
         c_pm = c_meta.get("peer_metrics", {})
 
-        c_ind = c_quote.get("industry") or c.industry or ""
-        c_sec = c_quote.get("sector") or c.sector or ""
+        raw_c_sec = None if is_generic_label(c_quote.get("sector")) else c_quote.get("sector")
+        if not raw_c_sec and not is_generic_label(c.sector):
+            raw_c_sec = c.sector
+        raw_c_ind = None if is_generic_label(c_quote.get("industry")) else c_quote.get("industry")
+        if not raw_c_ind and not is_generic_label(c.industry):
+            raw_c_ind = c.industry
+        c_sec, c_ind = resolve_sector_and_industry(sym, name, raw_c_sec, raw_c_ind)
 
-        # Priority 1: Sub-industry match (0) vs Sector match (1) vs Other (2)
-        if _is_sub_industry_match(industry, c_ind, clean_sym, sym, name):
+        # Priority 1: Sub-industry match (0) vs Same-sector match (1) vs Cross-sector (2)
+        if _is_sub_industry_match(industry, c_ind, clean_sym, sym, name, sector, c_sec, resolved_name):
             ind_score = 0
-        elif (sector and c_sec and sector.lower() in c_sec.lower()) or (sector and c_ind and sector.lower() in c_ind.lower()):
+        elif (
+            not is_generic_label(sector)
+            and not is_generic_label(c_sec)
+            and (sector.lower() in c_sec.lower() or c_sec.lower() in sector.lower())
+        ):
             ind_score = 1
+        elif flagship_peers and sym in flagship_peers:
+            ind_score = 0
         else:
             ind_score = 2
 
-        # Priority 2: Populated financials (0 if has P/E and OPM, 1 otherwise)
+        # Priority 2: Populated financials (0 if has profitability/valuation metrics, 1 otherwise)
         has_fin = bool(
-            (c_pm.get("pe_ratio") is not None or c_quote.get("trailing_pe") is not None or c_quote.get("trailingPE") is not None) and
-            (c_pm.get("opm_pct") is not None or c_quote.get("operatingMargins") is not None)
+            (c_pm.get("pe_ratio") is not None or c_quote.get("trailing_pe") is not None or c_quote.get("trailingPE") is not None)
+            or (c_pm.get("market_cap") is not None or c_quote.get("market_cap") is not None or c_quote.get("marketCap") is not None)
         )
         fin_score = 0 if has_fin else 1
 
-        # Priority 3: Market Cap Proximity (closest to target market cap)
+        # Priority 3: Log-scale Market Cap proximity (symmetric across multiples of size)
         cand_mcap = c_pm.get("market_cap") or c_quote.get("market_cap") or c_quote.get("marketCap")
-        if cand_mcap and target_mcap:
-            mcap_diff = abs(float(cand_mcap) - float(target_mcap))
-        elif cand_mcap:
-            mcap_diff = 1e16 - float(cand_mcap)
+        if cand_mcap and float(cand_mcap) > 0 and target_mcap and float(target_mcap) > 0:
+            mcap_diff = abs(math.log10(float(cand_mcap)) - math.log10(float(target_mcap)))
+        elif cand_mcap and float(cand_mcap) > 0:
+            mcap_diff = 100.0 - math.log10(float(cand_mcap))
         else:
-            mcap_diff = 1e18
+            mcap_diff = 1000.0
 
         return (ind_score, fin_score, mcap_diff)
 
     ranked_candidates = sorted(all_candidates, key=_rank_candidate)
+    if not is_generic_label(sector):
+        same_sector_ranked = [c for c in ranked_candidates if _rank_candidate(c)[0] < 2]
+        if same_sector_ranked:
+            ranked_candidates = same_sector_ranked
     selected_peers: List[Company] = ranked_candidates[:5]
 
     all_companies = [target_orm] + selected_peers
@@ -549,7 +611,7 @@ def get_sector_peers(symbol: str, db: Session) -> Dict[str, Any]:
             sym = m["symbol"]
             if sym in yf_map:
                 yf_data = yf_map[sym]
-                for key in ["price", "market_cap", "pe_ratio", "opm_pct", "net_margin_pct", "roe_pct", "revenue_growth_pct", "ev_to_ebitda", "ebitda_margin_pct", "price_to_book"]:
+                for key in ["price", "market_cap", "pe_ratio", "opm_pct", "net_margin_pct", "roe_pct", "revenue_growth_pct", "ev_to_ebitda", "ebitda_margin_pct", "price_to_book", "total_debt", "net_debt", "revenue", "ebitda", "beta"]:
                     if m.get(key) is None and yf_data.get(key) is not None:
                         m[key] = yf_data[key]
 

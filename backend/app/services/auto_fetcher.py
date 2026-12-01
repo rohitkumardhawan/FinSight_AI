@@ -7,9 +7,10 @@ and official SEC EDGAR 10-K XBRL facts.
 """
 
 from typing import Dict, Any, List, Optional
-from datetime import datetime
+from datetime import date, datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 import time
+import re
 import logging
 import pandas as pd
 import httpx
@@ -18,9 +19,18 @@ import yfinance as yf
 from app.core.config import settings
 from app.schemas.dataset import FinancialPeriodRecord, ParsedCompanyDataset
 from app.services.insights_engine import generate_auto_insights
+from app.services.sector_taxonomy import resolve_company_display_name, resolve_sector_and_industry
 from app.financial.metrics import calculate_net_debt
 
 logger = logging.getLogger(__name__)
+
+
+class TickerNotFoundError(ValueError):
+    """Raised when a ticker symbol cannot be validated against live market exchanges."""
+    pass
+
+
+_TICKER_SYNTAX_RE = re.compile(r"^[A-Z0-9][A-Z0-9.\-&^=]{0,23}$")
 
 def normalize_backend_exchange(symbol: str, raw_exchange: Optional[str]) -> str:
     """Normalizes exchange identifiers so NSI -> NSE, BOM -> BSE, NMS -> NASDAQ, etc."""
@@ -69,9 +79,141 @@ FALLBACK_FX_RATES: Dict[tuple[str, str], float] = {
     ("TWD", "USD"): 0.0307,
 }
 
+# Historical Indian Fiscal Year (Apr-Mar) average USD/INR reference rates for offline/deterministic fallback
+HISTORICAL_USD_INR_INDIAN_FY: Dict[int, float] = {
+    2016: 65.46,
+    2017: 67.07,
+    2018: 64.45,
+    2019: 69.89,
+    2020: 70.88,
+    2021: 74.20,
+    2022: 74.51,
+    2023: 80.39,
+    2024: 82.79,
+    2025: 84.57,
+    2026: 88.62,
+}
+
+HISTORICAL_USD_INR_CALENDAR: Dict[int, float] = {
+    2016: 67.19,
+    2017: 65.12,
+    2018: 68.39,
+    2019: 70.42,
+    2020: 74.10,
+    2021: 73.92,
+    2022: 78.60,
+    2023: 82.57,
+    2024: 83.68,
+    2025: 86.25,
+    2026: 89.20,
+}
 
 _FX_CACHE: Dict[tuple[str, str], tuple[float, float]] = {}
+_FX_HIST_SERIES_CACHE: Dict[tuple[str, str], tuple[Optional[pd.Series], float]] = {}
+_FX_PERIOD_CACHE: Dict[tuple[str, str, str], float] = {}
 _FX_CACHE_TTL = 3600.0  # 1 hour
+
+
+def _get_fx_history_series(from_curr: str, to_curr: str) -> Optional[pd.Series]:
+    """Fetches daily close FX history once per currency pair (cached 1h)."""
+    key = (from_curr, to_curr)
+    now_ts = time.monotonic()
+    cached = _FX_HIST_SERIES_CACHE.get(key)
+    if cached and (now_ts - cached[1]) < _FX_CACHE_TTL:
+        return cached[0]
+
+    series: Optional[pd.Series] = None
+    for pair, invert in [(f"{from_curr}{to_curr}=X", False), (f"{to_curr}{from_curr}=X", True)]:
+        try:
+            hist = yf.Ticker(pair).history(period="12y")
+            if hist is not None and not hist.empty and "Close" in hist.columns:
+                s = hist["Close"].dropna().astype(float)
+                s = s[s > 0]
+                if not s.empty:
+                    if hasattr(s.index, "tz") and s.index.tz is not None:
+                        s.index = s.index.tz_localize(None)
+                    series = (1.0 / s) if invert else s
+                    break
+        except Exception:
+            continue
+
+    _FX_HIST_SERIES_CACHE[key] = (series, now_ts)
+    return series
+
+
+def _period_fx_window(
+    fiscal_year: Optional[int],
+    fiscal_period: Optional[str],
+    is_indian_fy: bool,
+) -> Optional[tuple[pd.Timestamp, pd.Timestamp]]:
+    """Determines [start, end] date bounds for a fiscal year or calendar quarter."""
+    fp_str = str(fiscal_period or "").strip().upper()
+    m_q = re.search(r"Q([1-4])\s*(\d{4})?", fp_str)
+    if m_q:
+        q_num = int(m_q.group(1))
+        yr = int(m_q.group(2)) if m_q.group(2) else (int(fiscal_year) if fiscal_year else None)
+        if not yr:
+            return None
+        start_month = (q_num - 1) * 3 + 1
+        end_month = start_month + 2
+        end_day = 31 if end_month in (3, 12) else 30
+        return (pd.Timestamp(year=yr, month=start_month, day=1), pd.Timestamp(year=yr, month=end_month, day=end_day))
+
+    if fiscal_year:
+        yr = int(fiscal_year)
+        if is_indian_fy:
+            return (pd.Timestamp(year=yr - 1, month=4, day=1), pd.Timestamp(year=yr, month=3, day=31))
+        return (pd.Timestamp(year=yr, month=1, day=1), pd.Timestamp(year=yr, month=12, day=31))
+    return None
+
+
+def get_historical_fx_rate(
+    from_curr: str,
+    to_curr: str,
+    fiscal_year: Optional[int] = None,
+    fiscal_period: Optional[str] = None,
+    is_indian_fy: bool = False,
+) -> float:
+    """
+    Returns period-appropriate historical average FX rate instead of applying today's
+    spot rate across historical years (preventing FX drift on INFY.NS, TCS.NS, etc.).
+    """
+    from_curr = (from_curr or "").strip().upper()
+    to_curr = (to_curr or "").strip().upper()
+    if not from_curr or not to_curr or from_curr == to_curr:
+        return 1.0
+
+    period_key = f"{fiscal_year or ''}:{fiscal_period or ''}:{'IN' if is_indian_fy else 'GL'}"
+    cache_key = (from_curr, to_curr, period_key)
+    if cache_key in _FX_PERIOD_CACHE:
+        return _FX_PERIOD_CACHE[cache_key]
+
+    # Deterministic USD<->INR historical fiscal average when known for past/settled years,
+    # or live historical daily close mean from Yahoo FX series for the fiscal window.
+    rate: Optional[float] = None
+    window = _period_fx_window(fiscal_year, fiscal_period, is_indian_fy)
+
+    if window is not None:
+        series = _get_fx_history_series(from_curr, to_curr)
+        if series is not None and not series.empty:
+            start_dt, end_dt = window
+            sliced = series[(series.index >= start_dt) & (series.index <= end_dt)]
+            if len(sliced) >= 15:
+                rate = float(sliced.mean())
+
+    if rate is None and fiscal_year:
+        yr_int = int(fiscal_year)
+        if {from_curr, to_curr} == {"USD", "INR"}:
+            ref_table = HISTORICAL_USD_INR_INDIAN_FY if is_indian_fy else HISTORICAL_USD_INR_CALENDAR
+            hist_usd_inr = ref_table.get(yr_int)
+            if hist_usd_inr and hist_usd_inr > 0:
+                rate = hist_usd_inr if (from_curr, to_curr) == ("USD", "INR") else (1.0 / hist_usd_inr)
+
+    if rate is None or rate <= 0:
+        rate = get_fx_rate(from_curr, to_curr)
+
+    _FX_PERIOD_CACHE[cache_key] = float(rate)
+    return float(rate)
 
 
 def get_fx_rate(from_curr: str, to_curr: str) -> float:
@@ -141,7 +283,7 @@ STATEMENT_MONETARY_FIELDS = [
     "cash_and_equivalents", "receivables", "inventory", "other_current_assets",
     "net_ppe", "investments", "other_non_current_assets", "non_current_assets",
     "total_liabilities", "current_liabilities", "trade_payables", "total_debt",
-    "other_liabilities", "total_equity", "net_debt", "net_working_capital",
+    "other_liabilities", "minority_interest", "total_equity", "net_debt", "net_working_capital",
     "invested_capital", "operating_cash_flow", "capital_expenditure",
     "investing_cash_flow", "financing_cash_flow", "net_change_in_cash",
     "free_cash_flow"
@@ -345,7 +487,11 @@ def fetch_company_data(symbol: str) -> ParsedCompanyDataset:
     for a given symbol (Indian or US/Global), and normalizes it into ParsedCompanyDataset.
     Uses concurrent threads for quote, price history, annual/quarterly statements, and 10Y backfill.
     """
-    clean_symbol = symbol.strip().upper()
+    clean_symbol = (symbol or "").strip().upper()
+    if not clean_symbol or not _TICKER_SYNTAX_RE.match(clean_symbol):
+        raise TickerNotFoundError(
+            f"Ticker '{clean_symbol}' has invalid symbol syntax or is not a valid listed equity."
+        )
     ticker = yf.Ticker(clean_symbol)
 
     def _fetch_price_hist(sym: str) -> List[Dict[str, Any]]:
@@ -418,11 +564,9 @@ def fetch_company_data(symbol: str) -> ParsedCompanyDataset:
         except Exception as bo_err:
             logger.debug(f"BSE fallback check error for {clean_symbol}: {bo_err}")
 
-    company_name = (
-        info.get("longName")
-        or info.get("shortName")
-        or info.get("displayName")
-        or clean_symbol
+    company_name = resolve_company_display_name(
+        clean_symbol,
+        info.get("longName") or info.get("shortName") or info.get("displayName") or clean_symbol,
     )
     raw_exchange = info.get("exchange")
     if not raw_exchange and fast_info:
@@ -472,17 +616,12 @@ def fetch_company_data(symbol: str) -> ParsedCompanyDataset:
     if not shares_outstanding and market_cap and current_price and current_price > 0:
         shares_outstanding = float(market_cap) / float(current_price)
 
-    sector = info.get("sector")
-    industry = info.get("industry")
-    if "ASIANPAINT" in clean_symbol:
-        if not sector or sector.lower() in ("general", "none", ""):
-            sector = "Basic Materials"
-        if not industry or industry.lower() in ("general", "none", ""):
-            industry = "Specialty Chemicals"
-    if not sector:
-        sector = "General"
-    if not industry:
-        industry = "General"
+    sector, industry = resolve_sector_and_industry(
+        clean_symbol,
+        company_name=company_name,
+        sector=info.get("sector"),
+        industry=info.get("industry"),
+    )
 
     # 2. Collect Price History (5y monthly) from parallel worker
     price_history: List[Dict[str, Any]] = []
@@ -511,6 +650,37 @@ def fetch_company_data(symbol: str) -> ParsedCompanyDataset:
     for stmt in (income_stmt, balance_sheet, cashflow):
         if stmt is not None and not stmt.empty:
             all_dates.update(stmt.columns)
+
+    # Strict live exchange existence validation before proceeding or triggering backfill DB persistence
+    has_identity = bool(
+        info.get("longName")
+        or info.get("shortName")
+        or info.get("displayName")
+        or info.get("quoteType")
+    )
+    has_quote_data = (
+        (current_price is not None and float(current_price) > 0)
+        or (market_cap is not None and float(market_cap) > 0)
+    )
+    has_statements = len(all_dates) > 0
+    if not has_quote_data and not has_statements and not price_history:
+        try:
+            backfill_future.cancel()
+        except Exception:
+            pass
+        io_executor.shutdown(wait=False)
+        raise TickerNotFoundError(
+            f"Ticker '{clean_symbol}' does not exist or has no market quote, price history, or financial statements."
+        )
+    if not has_identity and not has_quote_data and not has_statements:
+        try:
+            backfill_future.cancel()
+        except Exception:
+            pass
+        io_executor.shutdown(wait=False)
+        raise TickerNotFoundError(
+            f"Ticker '{clean_symbol}' could not be verified as a listed security."
+        )
 
     sorted_dates = sorted(list(all_dates))
 
@@ -583,6 +753,7 @@ def fetch_company_data(symbol: str) -> ParsedCompanyDataset:
         if other_liab is None and total_liab is not None and current_liab is not None:
             other_liab = round(max(0.0, total_liab - current_liab), 2)
 
+        minority_interest = _get_metric_val(balance_sheet, ["Minority Interest"], dt)
         total_equity = _get_metric_val(balance_sheet, ["Stockholders Equity", "Common Stock Equity"], dt)
         net_debt = calculate_net_debt(total_debt, cash)
         nwc = _get_metric_val(balance_sheet, ["Working Capital"], dt)
@@ -646,6 +817,7 @@ def fetch_company_data(symbol: str) -> ParsedCompanyDataset:
             trade_payables=payables,
             total_debt=total_debt,
             other_liabilities=other_liab,
+            minority_interest=minority_interest,
             total_equity=total_equity,
             net_debt=net_debt,
             net_working_capital=nwc,
@@ -658,7 +830,12 @@ def fetch_company_data(symbol: str) -> ParsedCompanyDataset:
             free_cash_flow=fcf,
             source=f"Yahoo Finance ({clean_symbol})"
         )
-        periods.append(record)
+        # Do NOT append all-null Yahoo stub columns (e.g. empty FY2022) that block 10Y Screener backfill
+        if any(
+            val is not None
+            for val in (rev, op_inc, net_inc, total_assets, total_equity, cfo)
+        ):
+            periods.append(record)
 
     # 3b. Collect Quarterly Statements (last 4-6 quarters) from parallel worker
     try:
@@ -746,6 +923,7 @@ def fetch_company_data(symbol: str) -> ParsedCompanyDataset:
             if other_liab_q is None and total_liab_q is not None and current_liab_q is not None:
                 other_liab_q = round(max(0.0, total_liab_q - current_liab_q), 2)
 
+            minority_interest_q = _get_metric_val(q_balance_sheet, ["Minority Interest"], q_dt)
             total_equity_q = _get_metric_val(q_balance_sheet, ["Stockholders Equity", "Common Stock Equity"], q_dt)
             net_debt_q = calculate_net_debt(total_debt_q, cash_q)
             nwc_q = _get_metric_val(q_balance_sheet, ["Working Capital"], q_dt)
@@ -783,22 +961,9 @@ def fetch_company_data(symbol: str) -> ParsedCompanyDataset:
             if fcf_q is None and cfo_q is not None and capex_q is not None:
                 fcf_q = round(cfo_q - capex_q, 2)
 
-            # If company does not file quarterly cash flow statements (e.g. Indian stocks under SEBI),
-            # derive deterministic quarterly cash flow so Quarterly Cash Flow statement never displays '-'
-            if cfo_q is None and net_inc_q is not None:
-                cfo_q = round(net_inc_q + (depr_q or 0.0), 2)
-                if capex_q is None and depr_q:
-                    capex_q = round(depr_q * 0.8, 2)
-                fcf_q = round(cfo_q - (capex_q or 0.0), 2)
-                if cfi_q is None:
-                    cfi_q = round(-(capex_q or 0.0), 2)
-                if cff_q is None:
-                    cff_q = round(-(cfo_q * 0.35), 2)
-                if net_change_cash_q is None:
-                    net_change_cash_q = round(cfo_q + (cfi_q or 0.0) + (cff_q or 0.0), 2)
-
-            if net_change_cash_q is None and cfo_q is not None:
-                net_change_cash_q = round((cfo_q or 0.0) + (cfi_q or 0.0) + (cff_q or 0.0), 2)
+            # Quarterly cash flow statements are often omitted under SEBI rules; never fabricate CapEx or CFF
+            if net_change_cash_q is None and cfo_q is not None and cfi_q is not None and cff_q is not None:
+                net_change_cash_q = round(cfo_q + cfi_q + cff_q, 2)
 
             opm_q = round((op_inc_q / rev_q) * 100, 2) if (op_inc_q is not None and rev_q and rev_q > 0) else None
 
@@ -839,6 +1004,7 @@ def fetch_company_data(symbol: str) -> ParsedCompanyDataset:
                 trade_payables=payables_q,
                 total_debt=total_debt_q,
                 other_liabilities=other_liab_q,
+                minority_interest=minority_interest_q,
                 total_equity=total_equity_q,
                 net_debt=net_debt_q,
                 net_working_capital=nwc_q,
@@ -872,12 +1038,24 @@ def fetch_company_data(symbol: str) -> ParsedCompanyDataset:
     finally:
         io_executor.shutdown(wait=False)
 
+    def _has_populated_core(rec: FinancialPeriodRecord) -> bool:
+        return any(
+            getattr(rec, f, None) is not None
+            for f in ("revenue", "net_income", "operating_income", "total_assets", "operating_cash_flow")
+        )
+
+    def _quarter_sort_tuple(rec: FinancialPeriodRecord) -> tuple[int, int]:
+        m_q = re.search(r"Q(\d)\s*(\d{4})?", str(rec.fiscal_period or ""), re.IGNORECASE)
+        q_n = int(m_q.group(1)) if m_q else 0
+        yr_v = int(m_q.group(2)) if (m_q and m_q.group(2)) else (rec.fiscal_year or 0)
+        return (yr_v, q_n)
+
     if bf_source == "sec" and bf_periods:
         try:
-            existing_years = {p.fiscal_year for p in periods if p.statement_type != "quarterly" and p.fiscal_year}
-            sec_periods = [sp for sp in bf_periods if sp.fiscal_year and sp.fiscal_year not in existing_years]
+            populated_years = {p.fiscal_year for p in periods if p.statement_type != "quarterly" and p.fiscal_year and _has_populated_core(p)}
+            sec_periods = [sp for sp in bf_periods if sp.fiscal_year and sp.fiscal_year not in populated_years]
             if sec_periods:
-                annual_p = [p for p in periods if p.statement_type != "quarterly"] + sec_periods
+                annual_p = [p for p in periods if p.statement_type != "quarterly" and _has_populated_core(p)] + sec_periods
                 annual_p.sort(key=lambda p: p.fiscal_year or 0)
                 quarterly_p = [p for p in periods if p.statement_type == "quarterly"]
                 periods = annual_p + quarterly_p
@@ -886,21 +1064,49 @@ def fetch_company_data(symbol: str) -> ParsedCompanyDataset:
 
     if bf_source == "screener" or (clean_symbol.endswith(".NS") or clean_symbol.endswith(".BO") or trading_currency == "INR"):
         try:
-            annual_p = [p for p in periods if p.statement_type != "quarterly"]
-            if len(annual_p) < 6:
-                existing_years = {p.fiscal_year for p in annual_p if p.fiscal_year}
+            annual_p = [p for p in periods if p.statement_type != "quarterly" and _has_populated_core(p)]
+            if len(annual_p) < 10:
+                populated_years = {p.fiscal_year for p in annual_p if p.fiscal_year}
                 screener_periods = bf_periods if bf_source == "screener" else []
-                to_add = [sp for sp in screener_periods if sp.fiscal_year and sp.fiscal_year not in existing_years]
+                to_add = [sp for sp in screener_periods if sp.fiscal_year and sp.fiscal_year not in populated_years]
                 if to_add:
                     annual_p = annual_p + to_add
-                    annual_p.sort(key=lambda p: p.fiscal_year or 0)
-                    quarterly_p = [p for p in periods if p.statement_type == "quarterly"]
-                    periods = annual_p + quarterly_p
                     logger.info(f"Merged {len(to_add)} historical years from Screener.in for {clean_symbol} (total annual: {len(annual_p)})")
+                # Also enrich missing fields (e.g. capex, opm, total_equity) on overlapping years cleanly
+                scr_by_yr = {sp.fiscal_year: sp for sp in screener_periods if sp.fiscal_year}
+                for ap in annual_p:
+                    sp = scr_by_yr.get(ap.fiscal_year)
+                    if not sp or ap is sp:
+                        continue
+                    for fld in ("operating_expenses", "depreciation_amortization", "ebitda", "interest_expense", "profit_before_tax", "tax_expense", "net_income", "total_equity", "total_debt", "total_assets", "operating_cash_flow"):
+                        if getattr(ap, fld, None) is None and getattr(sp, fld, None) is not None:
+                            setattr(ap, fld, getattr(sp, fld))
                 if len(annual_p) >= 6 or screener_periods:
                     historical_10y_synced = True
+                quarterly_p = [p for p in periods if p.statement_type == "quarterly"]
+                periods = annual_p + quarterly_p
         except Exception as scr_merge_err:
             logger.warning(f"Screener 10Y merge error for {clean_symbol}: {scr_merge_err}")
+
+    # Deduplicate and sort chronologically across both annual & quarterly records
+    ann_map: Dict[int, FinancialPeriodRecord] = {}
+    q_map: Dict[tuple[int, int], FinancialPeriodRecord] = {}
+    other_p: List[FinancialPeriodRecord] = []
+    for p in periods:
+        if p.statement_type == "quarterly" or str(p.fiscal_period or "").upper().startswith("Q"):
+            qk = _quarter_sort_tuple(p)
+            if qk not in q_map:
+                q_map[qk] = p
+        elif p.fiscal_year:
+            if p.fiscal_year not in ann_map or (not _has_populated_core(ann_map[p.fiscal_year]) and _has_populated_core(p)):
+                ann_map[p.fiscal_year] = p
+        else:
+            other_p.append(p)
+    periods = (
+        [ann_map[y] for y in sorted(ann_map.keys())]
+        + [q_map[k] for k in sorted(q_map.keys())]
+        + other_p
+    )
 
     # 3d. Universal Currency Mismatch Fix: Convert all statement monetary fields & EPS
     # if financial_currency != trading_currency (e.g. INFY.NS where statements are in USD and trading in INR),
@@ -936,24 +1142,36 @@ def fetch_company_data(symbol: str) -> ParsedCompanyDataset:
 
     needs_fx = (financial_currency != trading_currency) or ps_ratio_check
     fx_rate_applied = 1.0
+    historical_fx_by_period = False
     from_curr = financial_currency
     if needs_fx:
         if financial_currency == trading_currency and ps_ratio_check:
             from_curr = "USD"
-        fx_rate = get_fx_rate(from_curr, trading_currency)
-        fx_rate_applied = fx_rate
+        is_indian_fy = clean_symbol.endswith((".NS", ".BO")) or trading_currency == "INR"
+        spot_fx = get_fx_rate(from_curr, trading_currency)
+        fx_rate_applied = spot_fx
+        historical_fx_by_period = True
         logger.info(
-            f"Universal currency conversion for {clean_symbol}: "
+            f"Historical per-period currency conversion for {clean_symbol}: "
             f"financial_currency={from_curr} -> trading_currency={trading_currency}, "
-            f"fx_rate={fx_rate}"
+            f"spot_fx={spot_fx}"
         )
         for p in periods:
             if getattr(p, "source", "").startswith("Screener.in"):
                 continue
+            p_fx = get_historical_fx_rate(
+                from_curr,
+                trading_currency,
+                fiscal_year=getattr(p, "fiscal_year", None),
+                fiscal_period=getattr(p, "fiscal_period", None),
+                is_indian_fy=is_indian_fy,
+            )
+            if p_fx and p_fx > 0:
+                fx_rate_applied = p_fx
             for field in STATEMENT_MONETARY_FIELDS:
                 val = getattr(p, field, None)
                 if val is not None and not pd.isna(val):
-                    converted = round(float(val) * fx_rate, 4 if field == "eps" else 2)
+                    converted = round(float(val) * p_fx, 4 if field == "eps" else 2)
                     setattr(p, field, converted)
 
     # 4. Construct ParsedCompanyDataset
@@ -964,7 +1182,8 @@ def fetch_company_data(symbol: str) -> ParsedCompanyDataset:
         "trading_currency": trading_currency,
         "financial_currency": from_curr if needs_fx else financial_currency,
         "fx_converted_from": from_curr if needs_fx else None,
-        "fx_rate_applied": fx_rate_applied,
+        "fx_rate_applied": round(float(fx_rate_applied), 4),
+        "historical_fx_by_period": historical_fx_by_period,
         "shares_outstanding": shares_outstanding,
         "sector": sector,
         "industry": industry,
@@ -980,7 +1199,7 @@ def fetch_company_data(symbol: str) -> ParsedCompanyDataset:
         "heldPercentInstitutions": info.get("heldPercentInstitutions"),
         "historical_10y_synced": historical_10y_synced,
         "price_history": price_history,
-        "fetched_at": datetime.utcnow().isoformat()
+        "fetched_at": datetime.now(timezone.utc).isoformat()
     }
 
     dataset = ParsedCompanyDataset(

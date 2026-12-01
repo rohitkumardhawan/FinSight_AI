@@ -15,6 +15,10 @@ from sqlalchemy.orm import Session, load_only
 from sqlalchemy import select, or_, func
 
 from app.models.company import Company
+from app.services.sector_taxonomy import (
+    resolve_company_display_name,
+    resolve_sector_and_industry,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -162,12 +166,14 @@ def _query_db_companies(db: Session, query: str, limit: int = 12) -> List[Dict[s
             meta = comp.metadata_json or {}
             quote = meta.get("quote", {})
             market_cap = quote.get("market_cap") or meta.get("market_cap")
+            display_name = resolve_company_display_name(sym, comp.company_name)
+            resolved_sector, _ = resolve_sector_and_industry(sym, company_name=display_name, sector=comp.sector)
 
             mapped.append({
                 "symbol": sym,
-                "name": comp.company_name,
+                "name": display_name,
                 "exchange": exch,
-                "sector": comp.sector or "Indian Equities",
+                "sector": resolved_sector if resolved_sector != "General" else "Indian Equities",
                 "currency": currency,
                 "quote_type": "EQUITY",
                 "is_cached": True,
@@ -278,10 +284,17 @@ def _calculate_search_rank(item: Dict[str, Any], query: str) -> tuple:
     else:
         tier = 6
 
-    # Prefer cached items (0 before 1), prefer NSE (.NS) over BSE (.BO), then shorter symbols
+    # Prefer cached items (0 before 1), prefer NSE (.NS) over BSE (.BO), prefer featured Nifty leaders
+    # and larger Market Cap within same tier so 'hdfc' ranks HDFCBANK.NS ahead of HDFCAMC.NS.
     is_cached_score = 0 if item.get("is_cached") else 1
     exch_pref = 0 if sym.endswith(".NS") else 1 if not (sym.endswith(".BO") or sym.endswith(".L")) else 2
-    return (tier, is_cached_score, exch_pref, len(sym), sym)
+    featured_score = 0 if sym in FEATURED_NSE_LIST else 1
+    mcap_raw = item.get("market_cap")
+    try:
+        mcap_neg = -float(mcap_raw) if (mcap_raw is not None and float(mcap_raw) > 0) else 0.0
+    except Exception:
+        mcap_neg = 0.0
+    return (tier, exch_pref, featured_score, mcap_neg, is_cached_score, len(sym), sym)
 
 
 async def search_tickers(

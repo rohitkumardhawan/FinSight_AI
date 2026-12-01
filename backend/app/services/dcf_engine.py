@@ -11,6 +11,7 @@ Performs deterministic institutional DCF valuation modeling:
 
 from typing import List, Dict, Any, Optional
 import math
+import statistics
 import logging
 from pydantic import BaseModel, Field
 from fastapi import HTTPException, status
@@ -19,6 +20,7 @@ from sqlalchemy.orm import Session
 from app.models.company import Company
 from app.models.dataset import FinancialPeriod
 from app.financial.metrics import calculate_net_debt
+from app.services.sector_taxonomy import resolve_sector_and_industry, strip_exchange_suffix
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +74,134 @@ class DCFResponse(BaseModel):
     projection_years: int
     projected_periods: List[ProjectedPeriod]
     sensitivity_matrix: SensitivityMatrix
+    valuation_model: str = "FCFF_DCF"
+    cost_of_equity: Optional[float] = None
+    cost_of_debt: Optional[float] = None
+    beta_used: Optional[float] = None
+    book_equity_base: Optional[float] = None
+    roe_assumed: Optional[float] = None
+
+
+def _is_bank_or_nbfc(company: Company) -> bool:
+    """Identifies banks, NBFC lenders, and insurers where deposit/debt spreads replace industrial FCFF."""
+    sym = (company.symbol or company.ticker or "").upper()
+    root = strip_exchange_suffix(sym)
+    bank_roots = {
+        "HDFCBANK", "ICICIBANK", "SBIN", "KOTAKBANK", "AXISBANK", "INDUSINDBK",
+        "BANKBARODA", "PNB", "FEDERALBNK", "IDFCFIRSTB", "AUBANK", "BANDHANBNK",
+        "CANBK", "UNIONBANK", "YESBANK", "RBLBANK", "BAJFINANCE", "BAJAJFINSV",
+        "JIOFIN", "CHOLAFIN", "SHRIRAMFIN", "MUTHOOTFIN", "PFC", "RECLTD",
+        "SBILIFE", "HDFCLIFE", "ICICIPRULI", "ICICIGI", "JPM", "BAC", "WFC", "C",
+    }
+    if root in bank_roots:
+        return True
+    sec, ind = resolve_sector_and_industry(sym, company.company_name, company.sector, company.industry)
+    ind_l = ind.lower()
+    if any(k in ind_l for k in ("bank", "credit services", "insurance", "mortgage", "consumer finance")):
+        return True
+    name_l = (company.company_name or "").lower()
+    if sec.lower() == "financial services" and any(k in name_l for k in ("bank", "finserv", "finance", "insurance")):
+        return True
+    return False
+
+
+def _dedupe_annual_periods(periods: List[FinancialPeriod]) -> List[FinancialPeriod]:
+    """Filters and deduplicates annual periods ascending by fiscal_year for cross-endpoint parity."""
+    raw_annual = [
+        p for p in periods
+        if p.fiscal_year is not None
+        and getattr(p, "statement_type", "") != "quarterly"
+        and (not getattr(p, "fiscal_period", "") or str(p.fiscal_period).upper().startswith("FY"))
+    ]
+    if not raw_annual:
+        raw_annual = [p for p in periods if p.fiscal_year is not None]
+
+    by_yr: Dict[int, FinancialPeriod] = {}
+    for p in raw_annual:
+        yr = int(p.fiscal_year)
+        mj = p.metrics_json or {}
+        score = sum(
+            1 for k in ("revenue", "net_income", "operating_income", "total_equity", "free_cash_flow", "operating_cash_flow")
+            if mj.get(k) is not None
+        )
+        prev = by_yr.get(yr)
+        if prev is None:
+            by_yr[yr] = p
+        else:
+            prev_mj = prev.metrics_json or {}
+            prev_score = sum(
+                1 for k in ("revenue", "net_income", "operating_income", "total_equity", "free_cash_flow", "operating_cash_flow")
+                if prev_mj.get(k) is not None
+            )
+            if score > prev_score:
+                by_yr[yr] = p
+    return [by_yr[y] for y in sorted(by_yr.keys())]
+
+
+def calculate_dynamic_wacc_and_capm(
+    company: Company,
+    latest_metrics: Dict[str, Any],
+    market_cap: float,
+    is_inr: bool,
+    is_bank: bool,
+) -> tuple[float, float, Optional[float], float]:
+    """
+    Computes company-specific CAPM Cost of Equity and after-tax WACC instead of
+    applying a flat 11.5% rate across all Indian equities.
+    Returns: (wacc_or_ke, cost_of_equity, after_tax_cost_of_debt, beta_used)
+    """
+    meta = company.metadata_json or {}
+    quote = meta.get("quote") or {}
+    peer_m = meta.get("peer_metrics") or {}
+
+    rf = 0.070 if is_inr else 0.0425
+    erp = 0.055 if is_inr else 0.050
+
+    raw_beta = quote.get("beta") or peer_m.get("beta") or meta.get("beta")
+    try:
+        beta_val = float(raw_beta) if raw_beta is not None else 1.0
+        if not math.isfinite(beta_val) or beta_val <= 0:
+            beta_val = 1.0
+    except Exception:
+        beta_val = 1.0
+    beta_clamped = max(0.55, min(1.85, round(beta_val, 3)))
+
+    ke = rf + beta_clamped * erp
+    ke = max(0.085 if is_inr else 0.065, min(0.165 if is_inr else 0.145, ke))
+
+    if is_bank:
+        # Banks discount Excess Return / Residual Income directly at Cost of Equity (Ke)
+        ke_round = round(ke, 3)
+        return ke_round, round(ke, 4), None, beta_clamped
+
+    debt = max(0.0, float(latest_metrics.get("total_debt") or 0.0))
+    interest = abs(float(latest_metrics.get("interest_expense") or 0.0))
+    pbt = latest_metrics.get("profit_before_tax")
+    tax_exp = latest_metrics.get("tax_expense")
+
+    eff_tax = 0.25 if is_inr else 0.21
+    if pbt and float(pbt) > 0 and tax_exp is not None:
+        ratio = float(tax_exp) / float(pbt)
+        if 0.05 <= ratio <= 0.40:
+            eff_tax = ratio
+
+    if debt > 0 and interest > 0:
+        kd_pre = interest / debt
+        kd_pre = max(0.055 if is_inr else 0.035, min(0.130 if is_inr else 0.095, kd_pre))
+    else:
+        kd_pre = 0.085 if is_inr else 0.055
+
+    kd_after = kd_pre * (1.0 - eff_tax)
+
+    eq_weight_val = market_cap if market_cap and market_cap > 0 else float(latest_metrics.get("total_equity") or 0.0)
+    total_cap = eq_weight_val + debt
+    if total_cap > 0 and eq_weight_val > 0:
+        wacc = (eq_weight_val / total_cap) * ke + (debt / total_cap) * kd_after
+    else:
+        wacc = ke
+
+    wacc_round = round(max(0.080 if is_inr else 0.065, min(0.165 if is_inr else 0.145, wacc)), 3)
+    return wacc_round, round(ke, 4), round(kd_after, 4), beta_clamped
 
 
 def normalize_rate(val: Optional[float]) -> Optional[float]:
@@ -234,39 +364,166 @@ def extract_shares_and_price(
     return current_price, 1_000_000.0
 
 
+def _compute_bank_excess_return_dcf(
+    company: Company,
+    annual_periods: List[FinancialPeriod],
+    latest_metrics: Dict[str, Any],
+    quote_meta: Dict[str, Any],
+    currency: str,
+    is_inr: bool,
+    market_cap: float,
+    latest_rev: float,
+    fx_conv: Any,
+    growth_rate: float,
+    historical_cagr: float,
+    wacc: float,
+    terminal_growth: float,
+    projection_years: int,
+    shares_outstanding: float,
+    current_price: float,
+    beta_used: float,
+) -> DCFResponse:
+    """Computes Residual Income / Excess Return valuation for Banks, NBFCs & Insurers."""
+    roe_samples: List[float] = []
+    for p in annual_periods[-4:]:
+        pm = p.metrics_json or {}
+        ni_v = pm.get("net_income")
+        eq_v = pm.get("total_equity")
+        if ni_v is not None and eq_v and float(eq_v) > 0:
+            r = float(ni_v) / float(eq_v)
+            if 0.02 <= r <= 0.35:
+                roe_samples.append(r)
+
+    if roe_samples:
+        roe_assumed = float(statistics.median(roe_samples))
+    else:
+        raw_q_roe = quote_meta.get("returnOnEquity")
+        if raw_q_roe is not None:
+            roe_assumed = float(raw_q_roe) if abs(float(raw_q_roe)) <= 2.0 else float(raw_q_roe) / 100.0
+        else:
+            roe_assumed = 0.135
+    roe_assumed = max(0.06, min(0.24, round(roe_assumed, 4)))
+
+    book_equity_0 = float(latest_metrics.get("total_equity") or 0.0)
+    if is_inr and market_cap > 0 and latest_rev > 0 and (market_cap / latest_rev) > 100 and not fx_conv:
+        book_equity_0 = book_equity_0 * 84.5
+
+    latest_year = (annual_periods[-1].fiscal_year or 2026) if annual_periods else 2026
+    safe_shares = shares_outstanding if shares_outstanding > 0 else 1.0
+
+    def _eval_bank(disc_rate: float, tg_rate: float) -> tuple[List[ProjectedPeriod], float, float, float, float]:
+        periods_out: List[ProjectedPeriod] = []
+        pv_er = 0.0
+        bv_t = book_equity_0
+        for t in range(1, projection_years + 1):
+            er_t = bv_t * (roe_assumed - disc_rate)
+            df = 1.0 / ((1.0 + disc_rate) ** t)
+            pv_t = er_t * df
+            pv_er += pv_t
+            periods_out.append(ProjectedPeriod(
+                year=t,
+                fiscal_year_label=f"FY{latest_year + t}",
+                projected_fcf=round(er_t, 2),
+                discount_factor=round(df, 4),
+                pv_fcf=round(pv_t, 2),
+            ))
+            bv_t = bv_t * (1.0 + growth_rate)
+
+        tv_val = (bv_t * (roe_assumed - disc_rate) * (1.0 + tg_rate)) / (disc_rate - tg_rate)
+        pv_tv_val = tv_val / ((1.0 + disc_rate) ** projection_years)
+        eq_val = book_equity_0 + pv_er + pv_tv_val
+        return periods_out, pv_er, tv_val, pv_tv_val, eq_val
+
+    projected_periods, pv_excess_returns, terminal_value, pv_terminal_value, equity_value = _eval_bank(
+        wacc, terminal_growth
+    )
+    intrinsic_value = max(0.01, round(equity_value / safe_shares, 2))
+    upside_downside_pct = round(((intrinsic_value - current_price) / current_price) * 100.0, 2) if current_price > 0 else 0.0
+
+    wacc_rates = [round(wacc + delta, 4) for delta in [-0.02, -0.01, 0.0, 0.01, 0.02]]
+    tg_rates = [round(terminal_growth + delta, 4) for delta in [-0.01, -0.005, 0.0, 0.005, 0.01]]
+    matrix_rows: List[List[Optional[float]]] = []
+    for w in wacc_rates:
+        row: List[Optional[float]] = []
+        for tg in tg_rates:
+            if w <= tg + 0.005:
+                row.append(None)
+                continue
+            _, _, _, _, eq_s = _eval_bank(w, tg)
+            row.append(max(0.01, round(eq_s / safe_shares, 2)))
+        matrix_rows.append(row)
+
+    return DCFResponse(
+        symbol=company.symbol or company.ticker or "UNKNOWN",
+        company_name=company.company_name,
+        currency=currency,
+        current_price=round(current_price, 2),
+        intrinsic_value=intrinsic_value,
+        upside_downside_pct=upside_downside_pct,
+        enterprise_value=round(equity_value, 2),
+        equity_value=round(equity_value, 2),
+        pv_cash_flows=round(pv_excess_returns, 2),
+        pv_terminal_value=round(pv_terminal_value, 2),
+        terminal_value=round(terminal_value, 2),
+        net_debt=0.0,
+        shares_outstanding=round(shares_outstanding, 2),
+        fcf_base=round(book_equity_0 * (roe_assumed - wacc), 2),
+        fcf_estimated=False,
+        growth_rate=round(growth_rate, 4),
+        historical_cagr=round(historical_cagr, 4),
+        wacc=round(wacc, 4),
+        terminal_growth_rate=round(terminal_growth, 4),
+        projection_years=projection_years,
+        projected_periods=projected_periods,
+        sensitivity_matrix=SensitivityMatrix(
+            wacc_rates=wacc_rates,
+            terminal_growth_rates=tg_rates,
+            matrix=matrix_rows,
+        ),
+        valuation_model="EXCESS_RETURN_BANK",
+        cost_of_equity=round(wacc, 4),
+        cost_of_debt=None,
+        beta_used=beta_used,
+        book_equity_base=round(book_equity_0, 2),
+        roe_assumed=roe_assumed,
+    )
+
+
 def calculate_dcf(
     company: Company,
     periods: List[FinancialPeriod],
     request: Optional[DCFRequest] = None
 ) -> DCFResponse:
     """
-    Computes a full institutional DCF valuation model for a company.
-    Enforces strict validation: wacc > terminal_growth + 0.01
+    Computes an institutional valuation model:
+    - Non-financial companies: CAPM-based dynamic WACC + Gordon Growth FCFF DCF
+    - Banks / NBFCs / Insurers: Excess Return (Residual Income) over Book Equity at Cost of Equity (Ke)
+    Enforces strict validation: discount_rate > terminal_growth + 0.01 (HTTP 422 on violation)
     """
-    annual_periods = [
-        p for p in periods
-        if p.fiscal_year is not None
-        and getattr(p, "statement_type", "") != "quarterly"
-        and (not getattr(p, "fiscal_period", "") or getattr(p, "fiscal_period", "").startswith("FY"))
-    ]
-    if not annual_periods:
-        annual_periods = periods
+    annual_periods = _dedupe_annual_periods(periods)
 
     currency = (company.currency or "USD").upper()
     is_inr = (currency == "INR") or (company.symbol or "").endswith((".NS", ".BO"))
+    is_bank = _is_bank_or_nbfc(company)
 
-    # 1. Determine baseline defaults
-    default_wacc = 0.115 if is_inr else 0.090
+    latest_metrics = (annual_periods[-1].metrics_json or {}) if annual_periods else {}
+    quote_meta = (company.metadata_json or {}).get("quote", {})
+    market_cap = float(quote_meta.get("market_cap") or quote_meta.get("marketCap") or 0.0)
+
+    default_wacc, ke_val, kd_after_val, beta_used = calculate_dynamic_wacc_and_capm(
+        company,
+        latest_metrics,
+        market_cap,
+        is_inr=is_inr,
+        is_bank=is_bank,
+    )
     default_terminal_growth = 0.040 if is_inr else 0.025
     historical_cagr = calculate_historical_cagr(annual_periods)
 
     fcf_base_auto, fcf_est_auto, _, _, net_debt_auto = extract_fcf_and_debt(annual_periods)
-    latest_metrics = (sorted(annual_periods, key=lambda p: p.fiscal_year or 0)[-1].metrics_json or {}) if annual_periods else {}
     current_price_auto, shares_auto = extract_shares_and_price(company, latest_metrics)
 
     # Safety guard: if company is INR, but market_cap / latest_revenue > 100, ensure FCF & net debt are scaled
-    quote_meta = (company.metadata_json or {}).get("quote", {})
-    market_cap = float(quote_meta.get("market_cap") or 0.0)
     latest_rev = float(latest_metrics.get("revenue") or 0.0)
     fx_conv = quote_meta.get("fx_converted_from") or (company.metadata_json or {}).get("fx_converted_from")
     if is_inr and market_cap > 0 and latest_rev > 0 and (market_cap / latest_rev) > 100 and not fx_conv:
@@ -303,10 +560,36 @@ def calculate_dcf(
             )
         )
 
+    book_equity_0 = float(latest_metrics.get("total_equity") or 0.0)
+    if (
+        is_bank
+        and book_equity_0 > 0
+        and not (request and (request.free_cash_flow is not None or request.net_debt is not None))
+    ):
+        return _compute_bank_excess_return_dcf(
+            company=company,
+            annual_periods=annual_periods,
+            latest_metrics=latest_metrics,
+            quote_meta=quote_meta,
+            currency=currency,
+            is_inr=is_inr,
+            market_cap=market_cap,
+            latest_rev=latest_rev,
+            fx_conv=fx_conv,
+            growth_rate=growth_rate,
+            historical_cagr=historical_cagr,
+            wacc=wacc,
+            terminal_growth=terminal_growth,
+            projection_years=projection_years,
+            shares_outstanding=shares_outstanding,
+            current_price=current_price,
+            beta_used=beta_used,
+        )
+
     # 4. Project FCFs across projection horizon
     projected_periods: List[ProjectedPeriod] = []
     pv_cash_flows = 0.0
-    latest_year = (sorted(annual_periods, key=lambda p: p.fiscal_year or 0)[-1].fiscal_year or 2026) if annual_periods else 2026
+    latest_year = (annual_periods[-1].fiscal_year or 2026) if annual_periods else 2026
 
     current_fcf = fcf_base
     for t in range(1, projection_years + 1):
@@ -404,5 +687,9 @@ def calculate_dcf(
             wacc_rates=wacc_rates,
             terminal_growth_rates=tg_rates,
             matrix=matrix_rows
-        )
+        ),
+        valuation_model="FCFF_DCF",
+        cost_of_equity=ke_val,
+        cost_of_debt=kd_after_val,
+        beta_used=beta_used,
     )

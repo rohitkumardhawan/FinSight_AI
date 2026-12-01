@@ -23,7 +23,7 @@ from app.schemas.dataset import AskQuestionRequest, AskQuestionResponse
 from app.financial.metrics import calculate_all_ratios, calculate_net_debt, calculate_ev_to_ebitda
 from app.core.sanitizer import sanitize_floats
 from app.services.ticker_search import search_tickers
-from app.services.auto_fetcher import fetch_company_data
+from app.services.auto_fetcher import fetch_company_data, TickerNotFoundError
 from app.services.rag_service import index_company_chunks, ask_company_question
 from app.services.dcf_engine import calculate_dcf, DCFRequest, DCFResponse
 from app.services.risk_engine import calculate_risk_intelligence, RiskIntelligenceResponse
@@ -70,21 +70,31 @@ def invalidate_company_caches(symbol: Optional[str] = None) -> None:
 
 
 def _build_compact_verdict(company: Company, orm_periods: List[FinancialPeriod], symbol_clean: str) -> Optional[Dict[str, Any]]:
-    """Fast (<5ms) compact verdict + score summary for Overview banner."""
+    """Fast (<5ms) compact verdict + score summary for Overview banner, strictly synced to /dcf."""
     try:
+        now_mono = time.monotonic()
         cached_rec = _RECOMMENDATION_CACHE.get(symbol_clean)
-        if cached_rec:
+        if cached_rec and (now_mono - cached_rec[1]) < _FAST_CACHE_TTL:
             rec = cached_rec[0]
         else:
             rec = calculate_recommendation(company, orm_periods, db=None, include_live_ownership=False)
+
+        cached_dcf = _DCF_DEFAULT_CACHE.get(symbol_clean)
+        if cached_dcf and (now_mono - cached_dcf[1]) < _FAST_CACHE_TTL:
+            dcf_iv = cached_dcf[0].intrinsic_value
+            dcf_upside = cached_dcf[0].upside_downside_pct
+        else:
+            dcf_iv = rec.get("dcf_intrinsic_value")
+            dcf_upside = rec.get("dcf_upside_pct")
+
         consensus = rec.get("analyst_consensus") or {}
         return {
             "verdict": rec.get("verdict"),
             "rating": rec.get("rating"),
             "rating_color": rec.get("rating_color"),
             "score": rec.get("score"),
-            "dcf_intrinsic_value": rec.get("dcf_intrinsic_value"),
-            "dcf_upside_pct": rec.get("dcf_upside_pct"),
+            "dcf_intrinsic_value": dcf_iv,
+            "dcf_upside_pct": dcf_upside,
             "street_target_mean": consensus.get("target_mean"),
             "analyst_count": consensus.get("analyst_count"),
         }
@@ -283,8 +293,11 @@ def get_or_fetch_company_analysis(
             logger.info(f"Currency mismatch without FX detected for {symbol_clean} ({fin_curr} vs {curr}). Auto-invalidating.")
             should_refetch = True
 
-        # Invalidate INFY.NS if not FX-converted
-        if symbol_clean == "INFY.NS" and not fx_conv:
+        # Invalidate INFY.NS if not FX-converted or if legacy flat spot-FX was used without historical per-period FX
+        if fx_conv and not quote_meta.get("historical_fx_by_period"):
+            logger.info(f"Legacy flat-FX cache detected for {symbol_clean}. Auto-invalidating for historical FX parity.")
+            should_refetch = True
+        elif symbol_clean == "INFY.NS" and not fx_conv:
             logger.info(f"INFY.NS stale cache without FX detected. Auto-invalidating.")
             should_refetch = True
 
@@ -330,17 +343,30 @@ def get_or_fetch_company_analysis(
 
             periods_list = [p.metrics_json for p in company.periods if p.metrics_json and _is_valid_p(p.metrics_json)]
             if periods_list:
-                # Auto-backfill 10Y Screener data for Indian cached equities if missing (<6 annual periods)
+                # Auto-backfill 10Y Screener data for Indian cached equities if < 10 populated annual periods (including missing FY2022)
                 cached_meta = company.metadata_json or {}
-                annual_in_cache = [p for p in periods_list if p.get("statement_type") != "quarterly"]
+                def _is_pop_annual(pj: dict) -> bool:
+                    return pj.get("statement_type") != "quarterly" and any(
+                        pj.get(k) is not None for k in ("revenue", "net_income", "operating_income", "total_assets", "operating_cash_flow")
+                    )
+
+                annual_in_cache = [p for p in periods_list if _is_pop_annual(p)]
                 is_inr_stock = (company.currency or "").upper() == "INR" or symbol_clean.endswith((".NS", ".BO"))
-                if is_inr_stock and len(annual_in_cache) < 6 and not cached_meta.get("historical_10y_synced"):
+                if is_inr_stock and len(annual_in_cache) < 10 and not cached_meta.get("historical_10y_v2_synced"):
                     try:
                         from app.services.historical_backfill import fetch_screener_10y_periods
                         existing_years = {p.get("fiscal_year") for p in annual_in_cache if p.get("fiscal_year")}
                         screener_periods = fetch_screener_10y_periods(symbol_clean)
                         to_add = [sp for sp in screener_periods if sp.fiscal_year and sp.fiscal_year not in existing_years]
                         if to_add:
+                            # Remove any all-null stub rows in DB for backfilled years
+                            add_years = {sp.fiscal_year for sp in to_add}
+                            db.query(FinancialPeriod).filter(
+                                FinancialPeriod.company_id == company.id,
+                                FinancialPeriod.fiscal_year.in_(add_years),
+                                FinancialPeriod.statement_type != "quarterly",
+                            ).delete(synchronize_session=False)
+                            periods_list = [p for p in periods_list if not (p.get("statement_type") != "quarterly" and p.get("fiscal_year") in add_years)]
                             for sp in to_add:
                                 fp = FinancialPeriod(
                                     company_id=company.id,
@@ -351,15 +377,15 @@ def get_or_fetch_company_analysis(
                                 )
                                 db.add(fp)
                                 periods_list.append(sp.model_dump())
-                            periods_list.sort(key=lambda x: (1 if x.get("statement_type") == "quarterly" else 0, x.get("fiscal_year") or 0))
                         cached_meta["historical_10y_synced"] = True
+                        cached_meta["historical_10y_v2_synced"] = True
                         company.metadata_json = dict(cached_meta)
                         db.commit()
                         logger.info(f"Auto-backfilled {len(to_add)} historical years into cached {symbol_clean}")
                     except Exception as b_err:
                         logger.debug(f"Cached 10Y backfill error for {symbol_clean}: {b_err}")
 
-                # Auto-enrich quarterly periods and cash flow if missing in cached record
+                # Auto-enrich quarterly periods if missing in cached record (never fabricate quarterly CFs)
                 has_quarterly = any(p.get("statement_type") == "quarterly" for p in periods_list)
                 if not has_quarterly:
                     try:
@@ -378,31 +404,6 @@ def get_or_fetch_company_analysis(
                         db.commit()
                     except Exception as q_sync_err:
                         logger.debug(f"Failed to auto-enrich quarterly periods: {q_sync_err}")
-                else:
-                    # Ensure quarterly cash flow fields are not null in cached records
-                    updated_cached_cf = False
-                    for p in periods_list:
-                        if p.get("statement_type") == "quarterly" and p.get("operating_cash_flow") is None:
-                            net_inc = p.get("net_income")
-                            if net_inc is not None:
-                                depr = p.get("depreciation_amortization") or 0.0
-                                cfo = round(net_inc + depr, 2)
-                                capex = round(depr * 0.8, 2) if depr else None
-                                fcf = round(cfo - (capex or 0.0), 2)
-                                p["operating_cash_flow"] = cfo
-                                if p.get("capital_expenditure") is None and capex:
-                                    p["capital_expenditure"] = capex
-                                if p.get("free_cash_flow") is None:
-                                    p["free_cash_flow"] = fcf
-                                updated_cached_cf = True
-                    if updated_cached_cf:
-                        for db_p in company.periods:
-                            if db_p.statement_type == "quarterly" and db_p.metrics_json:
-                                for pj in periods_list:
-                                    if pj.get("fiscal_period") == db_p.fiscal_period:
-                                        db_p.metrics_json = pj
-                                        break
-                        db.commit()
 
                 # Ensure EBITDA, Balance Sheet memo items, and Cash Flow metrics are populated for all cached periods
                 for p in periods_list:
@@ -462,19 +463,20 @@ def get_or_fetch_company_analysis(
                     if tot_equity is not None:
                         p["invested_capital"] = round((p.get("net_debt") or 0.0) + tot_equity, 2)
 
-                    # Cash Flow line items
+                    # Repair legacy Screener cached bug where total_liabilities == total_assets (included equity)
+                    tot_liab_cur = p.get("total_liabilities")
+                    if tot_liab_cur is not None and tot_assets and tot_equity and abs(float(tot_liab_cur) - float(tot_assets)) < max(1e5, 0.01 * abs(float(tot_assets))):
+                        p["total_liabilities"] = round(max(0.0, float(tot_assets) - float(tot_equity) - float(p.get("minority_interest") or 0.0)), 2)
+
+                    # Cash Flow line items (exact identities only — never fabricate CFF/CapEx)
                     cfo = p.get("operating_cash_flow")
                     capex = p.get("capital_expenditure")
                     cfi = p.get("investing_cash_flow")
                     cff = p.get("financing_cash_flow")
                     if p.get("free_cash_flow") is None and cfo is not None and capex is not None:
                         p["free_cash_flow"] = round(cfo - abs(capex), 2)
-                    if cfi is None and capex is not None:
-                        p["investing_cash_flow"] = round(-abs(capex), 2)
-                    if cff is None and cfo is not None:
-                        p["financing_cash_flow"] = round(-(cfo * 0.35), 2)
-                    if p.get("net_change_in_cash") is None and cfo is not None:
-                        p["net_change_in_cash"] = round((cfo or 0.0) + (p.get("investing_cash_flow") or 0.0) + (p.get("financing_cash_flow") or 0.0), 2)
+                    if p.get("net_change_in_cash") is None and cfo is not None and cfi is not None and cff is not None:
+                        p["net_change_in_cash"] = round(cfo + cfi + cff, 2)
 
                 # Dynamically synchronize EV/EBITDA on read for latest annual period
                 raw_quote_dict = company.metadata_json.get("quote", {})
@@ -584,12 +586,78 @@ def get_or_fetch_company_analysis(
                     except Exception as err:
                         logger.debug(f"Failed to refresh cached trends: {err}")
 
+                import re as _re
+                def _p_rank(pj: dict) -> int:
+                    return sum(
+                        1 for k in ("revenue", "operating_income", "net_income", "total_assets", "total_liabilities", "total_equity", "operating_cash_flow")
+                        if pj.get(k) is not None
+                    )
+                def _q_sort_key(pj: dict) -> tuple[int, int]:
+                    fp_s = str(pj.get("fiscal_period") or "")
+                    m_q = _re.search(r"Q(\d)\s*(\d{4})?", fp_s, _re.IGNORECASE)
+                    q_n = int(m_q.group(1)) if m_q else 0
+                    yr_v = int(m_q.group(2)) if (m_q and m_q.group(2)) else int(pj.get("fiscal_year") or 0)
+                    return (yr_v, q_n)
+
+                ann_dedup: Dict[int, dict] = {}
+                q_dedup: Dict[tuple[int, int], dict] = {}
+                other_dedup: List[dict] = []
+                for pj in periods_list:
+                    if pj.get("statement_type") == "quarterly" or str(pj.get("fiscal_period") or "").upper().startswith("Q"):
+                        qk = _q_sort_key(pj)
+                        if qk not in q_dedup or _p_rank(pj) > _p_rank(q_dedup[qk]):
+                            q_dedup[qk] = pj
+                    elif pj.get("fiscal_year"):
+                        fy = int(pj["fiscal_year"])
+                        if fy not in ann_dedup or _p_rank(pj) > _p_rank(ann_dedup[fy]):
+                            ann_dedup[fy] = pj
+                    else:
+                        other_dedup.append(pj)
+
+                periods_list = (
+                    [ann_dedup[y] for y in sorted(ann_dedup.keys())]
+                    + [q_dedup[k] for k in sorted(q_dedup.keys())]
+                    + other_dedup
+                )
+
+                from app.services.sector_taxonomy import (
+                    is_generic_label,
+                    resolve_company_display_name,
+                    resolve_sector_and_industry,
+                )
+                resolved_display_name = resolve_company_display_name(symbol_clean, company.company_name)
+                raw_sec = None if is_generic_label(quote.get("sector")) else quote.get("sector")
+                if not raw_sec and not is_generic_label(company.sector):
+                    raw_sec = company.sector
+                raw_ind = None if is_generic_label(quote.get("industry")) else quote.get("industry")
+                if not raw_ind and not is_generic_label(company.industry):
+                    raw_ind = company.industry
+                resolved_sec, resolved_ind = resolve_sector_and_industry(
+                    symbol_clean,
+                    company_name=resolved_display_name,
+                    sector=raw_sec,
+                    industry=raw_ind,
+                )
+                if resolved_display_name != company.company_name or resolved_sec != company.sector or resolved_ind != company.industry:
+                    company.company_name = resolved_display_name
+                    company.sector = resolved_sec
+                    company.industry = resolved_ind
+                    try:
+                        db.commit()
+                    except Exception:
+                        db.rollback()
+                if isinstance(quote, dict) and not is_generic_label(resolved_sec):
+                    quote["sector"] = resolved_sec
+                    quote["industry"] = resolved_ind
+
                 compact_verdict = _build_compact_verdict(company, list(company.periods or []), symbol_clean)
                 payload_cached = sanitize_floats({
                     "company_id": company.id,
                     "symbol": company.symbol or company.ticker,
-                    "company_name": company.company_name,
+                    "company_name": resolved_display_name,
                     "exchange": norm_exch,
+                    "sector": resolved_sec,
+                    "industry": resolved_ind,
                     "currency": company.currency,
                     "data_source": company.data_source or "yfinance",
                     "last_synced_at": company.last_synced_at.isoformat() if company.last_synced_at else None,
@@ -609,6 +677,12 @@ def get_or_fetch_company_analysis(
     # 3. Auto-fetch live financials
     try:
         parsed = fetch_company_data(symbol_clean)
+    except TickerNotFoundError as not_found_ex:
+        logger.warning(f"Invalid/nonexistent ticker rejected before DB write ({symbol_clean}): {not_found_ex}")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Ticker '{symbol_clean}' not found on NSE/BSE/Global exchanges."
+        )
     except Exception as ex:
         logger.error(f"Failed to auto-fetch financials for {symbol_clean}: {ex}", exc_info=True)
         raise HTTPException(
@@ -697,6 +771,8 @@ def get_or_fetch_company_analysis(
         "symbol": company.symbol,
         "company_name": company.company_name,
         "exchange": company.exchange,
+        "sector": company.sector,
+        "industry": company.industry,
         "currency": company.currency,
         "data_source": company.data_source,
         "last_synced_at": company.last_synced_at.isoformat() if company.last_synced_at else None,
@@ -725,6 +801,11 @@ def get_company_sector_peers(
     """
     try:
         return get_sector_peers(symbol, db)
+    except TickerNotFoundError as not_found_ex:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(not_found_ex)
+        )
     except Exception as e:
         logger.error(f"Failed to get sector peers for {symbol}: {e}", exc_info=True)
         raise HTTPException(
@@ -808,6 +889,15 @@ def _resolve_company_and_periods(symbol: str, db: Session) -> tuple[Company, Lis
                     )
                 )
             ).scalars().first()
+        except HTTPException as http_ex:
+            if http_ex.status_code == status.HTTP_404_NOT_FOUND:
+                raise http_ex
+            logger.warning(f"Auto-fetch attempted for {symbol_clean} encountered HTTP {http_ex.status_code}: {http_ex.detail}")
+        except TickerNotFoundError as not_found_ex:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=str(not_found_ex)
+            )
         except Exception as e:
             logger.warning(f"Auto-fetch attempted for {symbol_clean} encountered: {e}")
 
@@ -927,6 +1017,11 @@ def calculate_company_dcf(
         return res
     except HTTPException:
         raise
+    except TickerNotFoundError as not_found_ex:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(not_found_ex)
+        )
     except Exception as e:
         logger.error(f"Error computing DCF for {symbol}: {e}", exc_info=True)
         raise HTTPException(
@@ -951,6 +1046,11 @@ def get_company_default_dcf(symbol: str, db: Session = Depends(get_db)):
         return res
     except HTTPException:
         raise
+    except TickerNotFoundError as not_found_ex:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(not_found_ex)
+        )
     except Exception as e:
         logger.error(f"Error computing default DCF for {symbol}: {e}", exc_info=True)
         raise HTTPException(
@@ -982,6 +1082,11 @@ def get_company_risk_intelligence(symbol: str, db: Session = Depends(get_db)):
         return res
     except HTTPException:
         raise
+    except TickerNotFoundError as not_found_ex:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(not_found_ex)
+        )
     except Exception as e:
         logger.error(f"Error computing risk intelligence for {symbol}: {e}", exc_info=True)
         raise HTTPException(
@@ -1004,6 +1109,11 @@ def get_company_ownership_endpoint(
         return get_company_ownership(symbol, db=db, force_refresh=refresh)
     except HTTPException:
         raise
+    except TickerNotFoundError as not_found_ex:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(not_found_ex)
+        )
     except Exception as e:
         logger.error(f"Error fetching ownership for {symbol}: {e}", exc_info=True)
         raise HTTPException(
@@ -1083,6 +1193,11 @@ def get_company_recommendation_endpoint(
         return res
     except HTTPException:
         raise
+    except TickerNotFoundError as not_found_ex:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(not_found_ex)
+        )
     except Exception as e:
         logger.error(f"Error computing quantitative recommendation for {symbol}: {e}", exc_info=True)
         raise HTTPException(
@@ -1366,7 +1481,8 @@ def create_company_statement(
 
     if ratio_rec:
         for k, v in ratios.items():
-            setattr(ratio_rec, k, Decimal(str(v)) if v is not None else None)
+            if hasattr(ratio_rec, k):
+                setattr(ratio_rec, k, Decimal(str(v)) if v is not None else None)
     else:
         ratio_rec = FinancialRatio(
             company_id=company_id,
@@ -1393,16 +1509,29 @@ def create_company_statement(
 # -------------------------------------------------------------
 
 @router.get("/{identifier}/ratios")
-def get_company_ratios(identifier: str, db: Session = Depends(get_db)):
-    """Get calculated financial ratios for a company by integer ID or symbol."""
+def get_company_ratios(
+    identifier: str,
+    period_type: str = Query("annual", description="Filter ratio series: 'annual', 'quarterly', or 'all'"),
+    db: Session = Depends(get_db),
+):
+    """
+    Get canonical deterministic financial ratios for a company by integer ID or symbol.
+    Defaults to annualized FY series (never un-annualized Q3 ROE/ROA on top) and
+    populates valuation multiples accurately using live market cap only on latest period.
+    """
     company = None
+    periods: List[FinancialPeriod] = []
     if identifier.isdigit():
         company = db.get(Company, int(identifier))
+        if company:
+            periods = (
+                db.query(FinancialPeriod)
+                .filter(FinancialPeriod.company_id == company.id)
+                .order_by(FinancialPeriod.fiscal_year.asc())
+                .all()
+            )
     if not company:
-        try:
-            company, _ = _resolve_company_and_periods(identifier, db)
-        except Exception:
-            pass
+        company, periods = _resolve_company_and_periods(identifier, db)
 
     if not company:
         raise HTTPException(
@@ -1410,68 +1539,161 @@ def get_company_ratios(identifier: str, db: Session = Depends(get_db)):
             detail=f"Company with identifier '{identifier}' not found."
         )
 
-    # 1. Query database FinancialRatio table
-    query = (
-        select(FinancialRatio)
-        .where(FinancialRatio.company_id == company.id)
-        .order_by(FinancialRatio.fiscal_year.desc(), FinancialRatio.fiscal_period.desc())
-    )
-    db_ratios = db.execute(query).scalars().all()
-    if db_ratios:
-        return sanitize_floats([
-            {
-                "id": r.id,
-                "company_id": r.company_id,
-                "fiscal_year": r.fiscal_year,
-                "fiscal_period": r.fiscal_period,
-                "gross_margin": float(r.gross_margin) if r.gross_margin is not None else None,
-                "operating_margin": float(r.operating_margin) if r.operating_margin is not None else None,
-                "net_profit_margin": float(r.net_profit_margin) if r.net_profit_margin is not None else None,
-                "current_ratio": float(r.current_ratio) if r.current_ratio is not None else None,
-                "quick_ratio": float(r.quick_ratio) if r.quick_ratio is not None else None,
-                "debt_to_equity": float(r.debt_to_equity) if r.debt_to_equity is not None else None,
-                "return_on_equity": float(r.return_on_equity) if r.return_on_equity is not None else None,
-                "return_on_assets": float(r.return_on_assets) if r.return_on_assets is not None else None,
-                "pe_ratio": float(r.pe_ratio) if r.pe_ratio is not None else None,
-                "ev_to_ebitda": float(r.ev_to_ebitda) if r.ev_to_ebitda is not None else None,
-                "source": r.source
-            }
-            for r in db_ratios
-        ])
+    from app.services.recommendation_engine import _is_financial_sector
 
-    # 2. If FinancialRatio table has no rows, compute deterministically from company.periods
-    computed_ratios = []
-    for p in (company.periods or []):
+    meta = company.metadata_json or {}
+    quote = meta.get("quote") or {}
+    sym = (company.symbol or company.ticker or identifier).strip().upper()
+    is_bank = _is_financial_sector(company, quote, sym)
+    live_mcap = quote.get("market_cap") or quote.get("marketCap") or meta.get("market_cap")
+    live_pe = quote.get("trailing_pe") or quote.get("trailingPE")
+    live_pb = quote.get("priceToBook")
+    live_price = quote.get("current_price") or quote.get("regularMarketPrice")
+
+    def _is_quarterly(fp: FinancialPeriod, mj: dict) -> bool:
+        st = (getattr(fp, "statement_type", None) or mj.get("statement_type") or "").lower()
+        per = str(getattr(fp, "fiscal_period", None) or mj.get("fiscal_period") or "").upper()
+        return st == "quarterly" or per.startswith("Q")
+
+    p_mode = (period_type or "annual").strip().lower()
+    filtered_periods = []
+    for p in periods:
         mj = p.metrics_json or {}
-        if not mj:
+        if not mj or not any(mj.get(k) is not None for k in ("revenue", "net_income", "total_assets", "operating_income")):
             continue
+        is_q = _is_quarterly(p, mj)
+        if p_mode == "annual" and is_q:
+            continue
+        if p_mode == "quarterly" and not is_q:
+            continue
+        filtered_periods.append(p)
+
+    # Identify latest annual period index for live valuation multiple anchoring
+    annual_list = sorted([p for p in periods if not _is_quarterly(p, p.metrics_json or {}) and (p.metrics_json or {}).get("revenue") is not None], key=lambda x: x.fiscal_year or 0)
+    latest_annual_yr = annual_list[-1].fiscal_year if annual_list else None
+
+    computed_ratios = []
+    for p in filtered_periods:
+        mj = p.metrics_json or {}
         ratios = calculate_all_ratios(mj)
+        is_q = _is_quarterly(p, mj)
+        is_latest_ann = (not is_q) and (p.fiscal_year == latest_annual_yr)
+
+        rev = mj.get("revenue")
+        ni = mj.get("net_income")
+        eq = mj.get("total_equity")
+        ebitda = mj.get("ebitda")
+        if ebitda is None and (mj.get("operating_income") is not None or mj.get("ebit") is not None):
+            eb = mj.get("operating_income") if mj.get("operating_income") is not None else mj.get("ebit")
+            ebitda = eb + abs(mj.get("depreciation_amortization") or 0.0)
+        fcf = mj.get("free_cash_flow")
+        nd = calculate_net_debt(mj.get("total_debt"), mj.get("cash_and_equivalents")) if (mj.get("total_debt") is not None or mj.get("cash_and_equivalents") is not None) else mj.get("net_debt")
+
+        # Period Market Cap ONLY from live_mcap on latest annual OR historical share_price * shares
+        hist_mcap = None
+        if is_latest_ann and live_mcap and float(live_mcap) > 0:
+            hist_mcap = float(live_mcap)
+        elif mj.get("share_price") and mj.get("shares_outstanding") and float(mj["shares_outstanding"]) > 0:
+            hist_mcap = float(mj["share_price"]) * float(mj["shares_outstanding"])
+        elif mj.get("share_price") and mj.get("eps") and float(mj["eps"]) > 0 and ni and float(ni) > 0:
+            hist_mcap = float(mj["share_price"]) * (float(ni) / float(mj["eps"]))
+
+        pe_val = mj.get("pe_ratio")
+        if pe_val is None and is_latest_ann:
+            if live_pe is not None:
+                pe_val = float(live_pe)
+            elif live_price and mj.get("eps") and float(mj["eps"]) > 0:
+                pe_val = round(float(live_price) / float(mj["eps"]), 2)
+            elif hist_mcap and ni and float(ni) > 0:
+                pe_val = round(hist_mcap / float(ni), 2)
+
+        pb_val = mj.get("price_to_book")
+        if pb_val is None:
+            if is_latest_ann and live_pb is not None:
+                pb_val = float(live_pb)
+            elif hist_mcap and eq and float(eq) > 0:
+                pb_val = round(hist_mcap / float(eq), 2)
+
+        ps_val = mj.get("price_to_sales")
+        if ps_val is None and hist_mcap and rev and float(rev) > 0:
+            ps_val = round(hist_mcap / float(rev), 2)
+
+        ev_ebitda = None if is_bank else mj.get("ev_to_ebitda")
+        if not is_bank and ev_ebitda is None and hist_mcap and ebitda and float(ebitda) > 0:
+            ev_ebitda = calculate_ev_to_ebitda(hist_mcap, nd, float(ebitda))
+
+        fcf_yield = mj.get("fcf_yield_pct")
+        if fcf_yield is None and not is_bank and fcf is not None and hist_mcap and hist_mcap > 0:
+            fcf_yield = round((float(fcf) / hist_mcap) * 100.0, 2)
+
         computed_ratios.append({
             "id": p.id,
             "company_id": company.id,
             "fiscal_year": p.fiscal_year,
             "fiscal_period": p.fiscal_period,
-            "gross_margin": ratios.get("gross_margin"),
-            "operating_margin": ratios.get("operating_margin"),
+            "is_annual": not is_q,
+            "is_financial_sector": is_bank,
+            "gross_margin": None if is_bank else ratios.get("gross_margin"),
+            "operating_margin": None if is_bank else ratios.get("operating_margin"),
             "net_profit_margin": ratios.get("net_profit_margin"),
-            "current_ratio": ratios.get("current_ratio"),
-            "quick_ratio": ratios.get("quick_ratio"),
-            "debt_to_equity": ratios.get("debt_to_equity"),
             "return_on_equity": ratios.get("return_on_equity"),
             "return_on_assets": ratios.get("return_on_assets"),
-            "pe_ratio": mj.get("pe_ratio"),
-            "ev_to_ebitda": mj.get("ev_to_ebitda"),
-            "fcf_yield_pct": mj.get("fcf_yield_pct"),
-            "price_to_sales": mj.get("price_to_sales"),
-            "price_to_book": mj.get("price_to_book"),
+            "roce": None if is_bank else ratios.get("roce"),
+            "roic": None if is_bank else ratios.get("roic"),
+            "current_ratio": None if is_bank else ratios.get("current_ratio"),
+            "quick_ratio": None if is_bank else ratios.get("quick_ratio"),
+            "debt_to_equity": ratios.get("debt_to_equity"),
+            "debt_to_ebitda": None if is_bank else ratios.get("debt_to_ebitda"),
+            "interest_coverage": None if is_bank else ratios.get("interest_coverage"),
+            "asset_turnover": ratios.get("asset_turnover"),
+            "inventory_turnover": None if is_bank else ratios.get("inventory_turnover"),
+            "receivables_turnover": None if is_bank else ratios.get("receivables_turnover"),
+            "dso_days": None if is_bank else ratios.get("dso_days"),
+            "pe_ratio": pe_val,
+            "ev_to_ebitda": ev_ebitda,
+            "pb_ratio": pb_val,
+            "price_to_book": pb_val,
+            "ps_ratio": ps_val,
+            "price_to_sales": ps_val,
+            "fcf_yield_pct": fcf_yield,
             "source": "Deterministic Pure-Python Engine"
         })
 
-    computed_ratios.sort(
-        key=lambda r: (r.get("fiscal_year") or 0, r.get("fiscal_period") or ""),
-        reverse=True
-    )
-    return sanitize_floats(computed_ratios)
+    if computed_ratios:
+        computed_ratios.sort(
+            key=lambda r: (r.get("fiscal_year") or 0, r.get("fiscal_period") or ""),
+            reverse=True
+        )
+        return sanitize_floats(computed_ratios)
+
+    # Fallback to manual FinancialRatio DB rows if company.periods is empty
+    db_ratios = db.execute(
+        select(FinancialRatio)
+        .where(FinancialRatio.company_id == company.id)
+        .order_by(FinancialRatio.fiscal_year.desc(), FinancialRatio.fiscal_period.desc())
+    ).scalars().all()
+    return sanitize_floats([
+        {
+            "id": r.id,
+            "company_id": r.company_id,
+            "fiscal_year": r.fiscal_year,
+            "fiscal_period": r.fiscal_period,
+            "is_annual": not str(r.fiscal_period or "").upper().startswith("Q"),
+            "is_financial_sector": is_bank,
+            "gross_margin": float(r.gross_margin) if r.gross_margin is not None else None,
+            "operating_margin": float(r.operating_margin) if r.operating_margin is not None else None,
+            "net_profit_margin": float(r.net_profit_margin) if r.net_profit_margin is not None else None,
+            "current_ratio": float(r.current_ratio) if r.current_ratio is not None else None,
+            "quick_ratio": float(r.quick_ratio) if r.quick_ratio is not None else None,
+            "debt_to_equity": float(r.debt_to_equity) if r.debt_to_equity is not None else None,
+            "return_on_equity": float(r.return_on_equity) if r.return_on_equity is not None else None,
+            "return_on_assets": float(r.return_on_assets) if r.return_on_assets is not None else None,
+            "pe_ratio": float(r.pe_ratio) if r.pe_ratio is not None else None,
+            "ev_to_ebitda": float(r.ev_to_ebitda) if r.ev_to_ebitda is not None else None,
+            "source": r.source
+        }
+        for r in db_ratios
+    ])
 
 @router.post("/{identifier}/ratios", response_model=FinancialRatioResponse, status_code=status.HTTP_201_CREATED)
 def create_company_ratio(

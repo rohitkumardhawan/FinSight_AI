@@ -118,16 +118,20 @@ export const CompanyCompareView: React.FC<CompanyCompareViewProps> = ({
       debtToEquity = latest.total_debt / latest.total_equity;
     }
 
-    // DCF intrinsic upside
+    // DCF intrinsic upside (prioritize canonical /dcf response over heuristic scenario base price)
     let dcfIntrinsic: number | null = null;
     let dcfUpside: number | null = null;
-    if (dcf?.base_case?.intrinsic_value_per_share) {
+    if (dcf?.intrinsic_value !== undefined && dcf?.intrinsic_value !== null) {
+      dcfIntrinsic = Number(dcf.intrinsic_value);
+    } else if (dcf?.base_case?.intrinsic_value_per_share) {
       dcfIntrinsic = Number(dcf.base_case.intrinsic_value_per_share);
     } else if (analysis.scenarios?.base_case_price) {
       dcfIntrinsic = Number(analysis.scenarios.base_case_price);
     }
 
-    if (dcfIntrinsic !== null && !isNaN(dcfIntrinsic) && price && price > 0) {
+    if (dcf?.upside_downside_pct !== undefined && dcf?.upside_downside_pct !== null && dcf?.intrinsic_value !== undefined && dcf?.intrinsic_value !== null) {
+      dcfUpside = Number(dcf.upside_downside_pct);
+    } else if (dcfIntrinsic !== null && !isNaN(dcfIntrinsic) && price && price > 0) {
       dcfUpside = ((dcfIntrinsic - price) / price) * 100;
     }
 

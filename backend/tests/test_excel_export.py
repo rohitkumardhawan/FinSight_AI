@@ -74,8 +74,12 @@ def test_excel_export_asianpaint_endpoint():
     assert ws_exec["B14"].value == "='DCF'!C34"  # Less: Net Debt
     assert ws_exec["B15"].value == "='DCF'!C35"  # Implied Equity Value
     assert ws_exec["B16"].value == "='DCF'!C37"  # DCF Intrinsic Fair Value / Share
-    assert ws_exec["B18"].value == "='Data Sheet'!B6"  # Current Trading Market Price
+    assert ws_exec["B18"].value == "='Data Sheet'!$B$8"  # Current Trading Market Price
     assert ws_exec["B19"].value == "='DCF'!C39"  # Implied Upside %
+
+    # Check Data Sheet Row 38 label
+    ws_data = wb["Data Sheet"]
+    assert ws_data["A38"].value == "Total Liabilities"
 
     # 2. Inspect HistoricalFS
     ws_hist = wb["HistoricalFS"]
@@ -91,8 +95,8 @@ def test_excel_export_asianpaint_endpoint():
     ws_dcf = wb["DCF"]
     assert ws_dcf["C31"].value == "=C29+C30"         # Enterprise Value
     assert ws_dcf["C35"].value == "=C31-C34"         # Equity Value
-    assert ws_dcf["C37"].value == "=C35/C36"         # Implied Price per share
-    assert ws_dcf["C39"].value == "=(C37-C38)/C38"   # Upside %
+    assert "C35/C36" in str(ws_dcf["C37"].value)     # Implied Price per share (guarded)
+    assert "(C37-C38)/C38" in str(ws_dcf["C39"].value)  # Upside % (guarded)
 
     # Check 5x5 sensitivity matrix contains dynamic closed-form formulas
     matrix_base_cell = ws_dcf["D46"].value  # Row 46, Col D

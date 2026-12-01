@@ -201,6 +201,10 @@ def get_company_ownership(
         or db_price
     )
 
+    if company is None and not info.get("longName") and not info.get("shortName") and not info.get("quoteType") and current_price is None:
+        from app.services.auto_fetcher import TickerNotFoundError
+        raise TickerNotFoundError(f"Ticker '{clean_sym}' not found on NSE/BSE/Global exchanges.")
+
     fx_fin_to_trade = get_fx_rate(financial_currency, trading_currency) if financial_currency != trading_currency else 1.0
     fx_usd_to_inr = get_fx_rate("USD", "INR") if trading_currency == "INR" else 1.0
 
@@ -247,13 +251,43 @@ def get_company_ownership(
         institutions_val = round(max(0.0, 100.0 - insiders_val), 2)
     public_retail_val = round(max(0.0, 100.0 - insiders_val - institutions_val), 2)
 
+    fii_pct: Optional[float] = None
+    dii_pct: Optional[float] = None
+    sh_source: Optional[str] = "Yahoo Finance" if (insiders_pct is not None or institutions_pct is not None) else None
+    sh_as_of: Optional[str] = None
+    has_sh_data = bool(
+        (insiders_pct is not None or institutions_pct is not None)
+        and (insiders_val > 0 or institutions_val > 0)
+    )
+
+    # Cloud IP fallback for Indian equities when Yahoo Finance returns missing or all-zero shareholding
+    if (clean_sym.endswith((".NS", ".BO")) or trading_currency == "INR") and not has_sh_data:
+        try:
+            from app.services.historical_backfill import fetch_screener_shareholding
+            scr_sh = fetch_screener_shareholding(clean_sym)
+            if scr_sh and scr_sh.get("has_data"):
+                insiders_val = scr_sh["promoters_insiders_pct"]
+                institutions_val = scr_sh["institutions_pct"]
+                public_retail_val = scr_sh["public_retail_pct"]
+                fii_pct = scr_sh.get("fii_pct")
+                dii_pct = scr_sh.get("dii_pct")
+                sh_as_of = scr_sh.get("as_of")
+                sh_source = scr_sh.get("source")
+                has_sh_data = True
+        except Exception as scr_sh_err:
+            logger.debug(f"Screener SHP fallback warning for {clean_sym}: {scr_sh_err}")
+
     shareholding_pattern = {
         "promoters_insiders_pct": insiders_val,
         "institutions_pct": institutions_val,
+        "fii_pct": fii_pct,
+        "dii_pct": dii_pct,
         "institutional_float_pct": inst_float_pct,
         "public_retail_pct": public_retail_val,
         "institutions_count": institutions_count,
-        "has_data": (insiders_pct is not None or institutions_pct is not None),
+        "as_of": sh_as_of,
+        "source": sh_source,
+        "has_data": has_sh_data,
     }
 
     # 2. Top Institutional & Mutual Fund Holders (combined Top 10 + separate lists)

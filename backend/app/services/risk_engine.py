@@ -487,7 +487,7 @@ def _generate_watchpoints(
     skip_ai: bool = False
 ) -> List[RiskWatchpoint]:
     """
-    Calls Gemini 3.8 Flash to synthesize 3 institutional watchpoints.
+    Calls Gemini Flash to synthesize 3 institutional watchpoints.
     Falls back gracefully to deterministic rule-based watchpoints if Gemini is unavailable or skip_ai=True.
     """
     symbol = company.symbol or company.ticker or ""
@@ -511,12 +511,16 @@ def _generate_watchpoints(
 
             executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
             try:
-                fut = executor.submit(
-                    lambda: client.models.generate_content(
-                        model="gemini-3.8-flash",
-                        contents=prompt
-                    )
-                )
+                def _call_risk_gemini():
+                    for mid in ["gemini-2.5-flash", "gemini-flash-latest", "gemini-2.0-flash"]:
+                        try:
+                            r = client.models.generate_content(model=mid, contents=prompt)
+                            if r and getattr(r, "text", None):
+                                return r
+                        except Exception:
+                            continue
+                    return None
+                fut = executor.submit(_call_risk_gemini)
                 resp = fut.result(timeout=2.5)
             finally:
                 executor.shutdown(wait=False)

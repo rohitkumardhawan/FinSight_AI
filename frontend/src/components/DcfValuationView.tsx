@@ -62,6 +62,12 @@ interface DCFData {
   projection_years: number;
   projected_periods: ProjectedPeriod[];
   sensitivity_matrix: SensitivityMatrix;
+  valuation_model?: string;
+  cost_of_equity?: number | null;
+  cost_of_debt?: number | null;
+  beta_used?: number | null;
+  book_equity_base?: number | null;
+  roe_assumed?: number | null;
 }
 
 interface DcfValuationViewProps {
@@ -285,7 +291,8 @@ export const DcfValuationView: React.FC<DcfValuationViewProps> = ({
     ? 'bg-rose-500/10 text-rose-400 border-rose-500/30'
     : 'bg-amber-500/10 text-amber-400 border-amber-500/30';
 
-  const maxFcf = Math.max(...data.projected_periods.map((p) => p.projected_fcf), 1);
+  const maxFcf = Math.max(...data.projected_periods.map((p) => Math.abs(p.projected_fcf)), 1);
+  const isBankModel = data.valuation_model === 'EXCESS_RETURN_BANK';
 
   return (
     <div className="space-y-6">
@@ -296,7 +303,7 @@ export const DcfValuationView: React.FC<DcfValuationViewProps> = ({
             <Calculator className="h-6 w-6" />
           </div>
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <h1 className="text-xl font-bold text-white tracking-tight">
                 {data.company_name}
               </h1>
@@ -306,6 +313,14 @@ export const DcfValuationView: React.FC<DcfValuationViewProps> = ({
               <span className="px-2 py-0.5 rounded text-[11px] font-medium bg-navy-800 text-slate-400 border border-navy-700">
                 {normalizeExchange('', data.symbol)}
               </span>
+              <span className={`px-2 py-0.5 rounded text-[10px] font-semibold border ${isBankModel ? 'bg-sky-500/10 text-sky-300 border-sky-500/30' : 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'}`}>
+                {isBankModel ? 'BFSI Excess Return Model' : 'CAPM FCFF Model'}
+              </span>
+              {data.beta_used != null && (
+                <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-navy-800 text-slate-300 border border-navy-700">
+                  β {data.beta_used.toFixed(2)} • {isBankModel ? 'Ke' : 'WACC'} {(data.wacc * 100).toFixed(1)}%
+                </span>
+              )}
             </div>
             <p className="text-xs text-slate-400 mt-0.5">
               Deterministic Institutional Discounted Cash Flow (DCF) & Sensitivity Model
@@ -401,15 +416,21 @@ export const DcfValuationView: React.FC<DcfValuationViewProps> = ({
           {/* Quick Metrics Strip */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 pt-5">
             <div>
-              <span className="text-[10px] uppercase font-semibold text-slate-400">Enterprise Value</span>
+              <span className="text-[10px] uppercase font-semibold text-slate-400">
+                {isBankModel ? 'Book Equity Base' : 'Enterprise Value'}
+              </span>
               <div className="text-sm font-bold text-slate-200 mt-0.5">
-                {formatFinancialValue(data.enterprise_value, data.currency)}
+                {formatFinancialValue(isBankModel ? (data.book_equity_base ?? data.enterprise_value) : data.enterprise_value, data.currency)}
               </div>
             </div>
             <div>
-              <span className="text-[10px] uppercase font-semibold text-slate-400">Net Debt</span>
+              <span className="text-[10px] uppercase font-semibold text-slate-400">
+                {isBankModel ? 'Assumed ROE / Ke' : 'Net Debt'}
+              </span>
               <div className="text-sm font-bold text-slate-200 mt-0.5">
-                {formatFinancialValue(data.net_debt, data.currency)}
+                {isBankModel
+                  ? `${((data.roe_assumed ?? 0) * 100).toFixed(1)}% / ${(data.wacc * 100).toFixed(1)}%`
+                  : formatFinancialValue(data.net_debt, data.currency)}
               </div>
             </div>
             <div>
@@ -419,7 +440,9 @@ export const DcfValuationView: React.FC<DcfValuationViewProps> = ({
               </div>
             </div>
             <div>
-              <span className="text-[10px] uppercase font-semibold text-slate-400">Base FCF ({data.fcf_estimated ? 'Est.' : 'Actual'})</span>
+              <span className="text-[10px] uppercase font-semibold text-slate-400">
+                {isBankModel ? 'Base Excess Return' : `Base FCF (${data.fcf_estimated ? 'Est.' : 'Actual'})`}
+              </span>
               <div className="text-sm font-bold text-slate-200 mt-0.5">
                 {formatFinancialValue(data.fcf_base, data.currency)}
               </div>
@@ -437,10 +460,10 @@ export const DcfValuationView: React.FC<DcfValuationViewProps> = ({
             <span className="text-[10px] text-slate-400">Live Math</span>
           </div>
 
-          {/* Slider 1: FCF Growth */}
+          {/* Slider 1: FCF / Equity Growth */}
           <div>
             <div className="flex justify-between text-xs mb-1">
-              <span className="text-slate-300 font-medium">FCF Projected Growth:</span>
+              <span className="text-slate-300 font-medium">{isBankModel ? 'Book Equity Growth:' : 'FCF Projected Growth:'}</span>
               <span className="text-gold-400 font-bold">{fcfGrowthPct.toFixed(1)}%</span>
             </div>
             <input
@@ -459,10 +482,10 @@ export const DcfValuationView: React.FC<DcfValuationViewProps> = ({
             </div>
           </div>
 
-          {/* Slider 2: WACC */}
+          {/* Slider 2: WACC / Cost of Equity */}
           <div>
             <div className="flex justify-between text-xs mb-1">
-              <span className="text-slate-300 font-medium">WACC (Discount Rate):</span>
+              <span className="text-slate-300 font-medium">{isBankModel ? 'Cost of Equity (Ke):' : 'WACC (Discount Rate):'}</span>
               <span className="text-gold-400 font-bold">{waccPct.toFixed(2)}%</span>
             </div>
             <input

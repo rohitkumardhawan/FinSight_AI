@@ -14,18 +14,51 @@ Endpoints:
 from typing import List, Optional, Dict, Any
 from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, Body, Response, Request, status
 from sqlalchemy.orm import Session
-from sqlalchemy import select, desc
+from sqlalchemy import select, desc, func, or_
 from app.db.session import get_db
 from app.models.company import Company
 from app.models.financial_statement import FinancialStatement
 from app.models.financial_ratio import FinancialRatio
 from app.schemas.statement import FinancialStatementCreate, FinancialStatementUpdate, FinancialStatementResponse
 from app.schemas.ratio import FinancialRatioResponse
-from app.services.csv_service import get_template_csv, parse_and_validate_csv, import_financial_statements
+from app.services.csv_service import (
+    extract_csv_text_from_upload,
+    get_template_csv,
+    parse_and_validate_csv,
+    import_financial_statements,
+)
 from app.financial.metrics import calculate_all_ratios
 from decimal import Decimal
 
 router = APIRouter(tags=["Financial Statements & CSV Engine"])
+
+
+def _resolve_target_company(company_ref: str, db: Session) -> Company:
+    """Resolves a company by numeric ID or ticker/symbol so import works from any tab."""
+    ref_clean = (company_ref or "").strip()
+    if ref_clean.isdigit():
+        comp = db.get(Company, int(ref_clean))
+        if comp:
+            return comp
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Company with ID {ref_clean} not found.",
+        )
+    sym_upper = ref_clean.upper()
+    comp = db.execute(
+        select(Company).where(
+            or_(
+                func.upper(Company.symbol) == sym_upper,
+                func.upper(Company.ticker) == sym_upper,
+            )
+        )
+    ).scalar_one_or_none()
+    if not comp:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Company '{sym_upper}' not found.",
+        )
+    return comp
 
 
 @router.get("/statements/csv-template")
@@ -43,19 +76,16 @@ def download_csv_template(
 
 @router.post("/companies/{company_id}/statements/csv-preview")
 async def preview_csv_upload(
-    company_id: int,
+    company_id: str,
     request: Request,
     default_statement_type: str = Query("annual_combined"),
     db: Session = Depends(get_db)
 ):
     """
-    Parses and validates a CSV financial statement file without writing to the database.
-    Accepts multipart/form-data (file upload), application/json (csv_text), or raw text.
-    Checks column validity, numerical formats, and flags existing duplicate periods.
+    Parses and validates a CSV or Excel (.xlsx) financial statement file without writing to the DB.
+    Accepts numeric company ID or ticker symbol (e.g. ASIANPAINT.NS), and multipart/JSON/raw payloads.
     """
-    company = db.get(Company, company_id)
-    if not company:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Company with ID {company_id} not found.")
+    company = _resolve_target_company(company_id, db)
 
     csv_text = ""
     content_type = request.headers.get("content-type", "")
@@ -65,7 +95,7 @@ async def preview_csv_upload(
         uploaded_file = form.get("file")
         if uploaded_file and hasattr(uploaded_file, "read"):
             content = await uploaded_file.read()
-            csv_text = content.decode("utf-8-sig", errors="replace")
+            csv_text = extract_csv_text_from_upload(getattr(uploaded_file, "filename", ""), content)
         elif "raw_csv" in form:
             csv_text = str(form["raw_csv"])
     elif "application/json" in content_type:
@@ -77,20 +107,18 @@ async def preview_csv_upload(
         except Exception:
             pass
     else:
-        # Raw text / csv
         raw_body = await request.body()
         csv_text = raw_body.decode("utf-8-sig", errors="replace")
 
     if not csv_text.strip():
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No CSV file or text payload provided.")
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No CSV or Excel file/text payload provided.")
 
-    result = parse_and_validate_csv(csv_text, company_id, db, default_statement_type)
-    return result
+    return parse_and_validate_csv(csv_text, company.id, db, default_statement_type)
 
 
 @router.post("/companies/{company_id}/statements/csv-import")
 async def execute_csv_import(
-    company_id: int,
+    company_id: str,
     payload: Dict[str, Any] = Body(...),
     db: Session = Depends(get_db)
 ):
@@ -98,9 +126,7 @@ async def execute_csv_import(
     Executes transaction-safe import of validated financial statement records.
     Automatically recalculates all financial ratios deterministically in pure Python.
     """
-    company = db.get(Company, company_id)
-    if not company:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Company with ID {company_id} not found.")
+    company = _resolve_target_company(company_id, db)
 
     preview_rows = payload.get("preview_rows", [])
     if not preview_rows:
@@ -110,7 +136,7 @@ async def execute_csv_import(
 
     try:
         import_result = import_financial_statements(
-            company_id=company_id,
+            company_id=company.id,
             preview_data=preview_rows,
             db=db,
             overwrite_duplicates=overwrite_duplicates

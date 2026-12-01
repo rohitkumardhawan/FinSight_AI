@@ -142,14 +142,15 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
   }, [displayPeriods]);
 
   const quarterlyPeriods = useMemo(() => {
+    const parseQ = (p: any) => {
+      const m = String(p.fiscal_period || '').match(/Q(\d)\s*(\d{4})?/i);
+      const q = m ? parseInt(m[1], 10) : 0;
+      const y = m && m[2] ? parseInt(m[2], 10) : (extractYear(p) || 0);
+      return y * 10 + q;
+    };
     return displayPeriods
       .filter((p: any) => !isAnnualPeriod(p))
-      .sort((a: any, b: any) => {
-        const ya = extractYear(a) || 0;
-        const yb = extractYear(b) || 0;
-        if (ya !== yb) return ya - yb;
-        return (a.fiscal_period || '').localeCompare(b.fiscal_period || '');
-      });
+      .sort((a: any, b: any) => parseQ(a) - parseQ(b));
   }, [displayPeriods]);
 
   const availableAnnualYears = useMemo(() => {
@@ -1107,14 +1108,22 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/[0.04] font-mono tabular-nums">
-                {[
-                  { key: 'sales_growth', label: 'Sales / Revenue CAGR' },
-                  { key: 'ebitda_growth', label: 'EBITDA CAGR' },
-                  { key: 'ebit_growth', label: 'Operating Profit (EBIT) CAGR' },
-                  { key: 'net_profit_growth', label: 'Net Profit CAGR' },
-                  { key: 'eps_growth', label: 'Diluted EPS CAGR' },
-                  { key: 'fcf_growth', label: 'Free Cash Flow (FCF) CAGR' },
-                ].map((row, rIdx) => {
+                {(() => {
+                  const secInd = `${data?.sector || ''} ${data?.industry || ''} ${quote?.sector || ''} ${quote?.industry || ''}`.toLowerCase();
+                  const isBankCo = /bank|credit services|nbfc|finserv|insurance/.test(secInd);
+                  const growthRows = [
+                    { key: 'sales_growth', label: isBankCo ? 'Total Income / NII CAGR' : 'Sales / Revenue CAGR' },
+                    ...(!isBankCo
+                      ? [
+                          { key: 'ebitda_growth', label: 'EBITDA CAGR' },
+                          { key: 'ebit_growth', label: 'Operating Profit (EBIT) CAGR' },
+                        ]
+                      : []),
+                    { key: 'net_profit_growth', label: 'Net Profit CAGR' },
+                    { key: 'eps_growth', label: 'Diluted EPS CAGR' },
+                    ...(!isBankCo ? [{ key: 'fcf_growth', label: 'Free Cash Flow (FCF) CAGR' }] : []),
+                  ];
+                  return growthRows.map((row, rIdx) => {
                   const metricMap = cagrMetrics[row.key] || {};
                   return (
                     <tr key={rIdx} className="hover:bg-navy-800/40 transition-colors">
@@ -1142,7 +1151,8 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
                       })}
                     </tr>
                   );
-                })}
+                });
+                })()}
               </tbody>
             </table>
           </div>
@@ -1211,7 +1221,6 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
                         <span className="text-sky-400 text-xs">
                           {p.fiscal_period || (p.fiscal_year ? `FY${p.fiscal_year}` : 'FY')}
                         </span>
-                        <div className="text-[10px] text-slate-500 font-normal">{p.fiscal_year}</div>
                       </th>
                     ))}
                   </tr>

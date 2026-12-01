@@ -298,26 +298,26 @@ export const RiskIntelligenceView: React.FC<RiskIntelligenceViewProps> = ({
           </div>
 
           {/* Quick Pillar Scores Overview */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 md:border-l md:border-navy-800 md:pl-6">
-            <div>
-              <span className="text-[10px] uppercase font-semibold text-slate-400">Leverage</span>
-              <div className="text-sm font-bold text-slate-200 mt-0.5">{p1.pillar_score}/100</div>
-              <span className={`text-[10px] font-medium ${getTierColor(p1.risk_level).text}`}>{p1.risk_level}</span>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-x-5 gap-y-3 md:border-l md:border-navy-800 md:pl-6 md:shrink-0">
+            <div className="min-w-[82px]">
+              <span className="text-[10px] uppercase font-semibold text-slate-400 block">Leverage</span>
+              <div className="text-sm font-bold text-slate-200 mt-0.5 whitespace-nowrap tabular-nums">{p1.pillar_score}/100</div>
+              <span className={`text-[10px] font-medium block ${getTierColor(p1.risk_level).text}`}>{p1.risk_level}</span>
             </div>
-            <div>
-              <span className="text-[10px] uppercase font-semibold text-slate-400">Stability</span>
-              <div className="text-sm font-bold text-slate-200 mt-0.5">{p2.pillar_score}/100</div>
-              <span className={`text-[10px] font-medium ${getTierColor(p2.risk_level).text}`}>{p2.risk_level}</span>
+            <div className="min-w-[82px]">
+              <span className="text-[10px] uppercase font-semibold text-slate-400 block">Stability</span>
+              <div className="text-sm font-bold text-slate-200 mt-0.5 whitespace-nowrap tabular-nums">{p2.pillar_score}/100</div>
+              <span className={`text-[10px] font-medium block ${getTierColor(p2.risk_level).text}`}>{p2.risk_level}</span>
             </div>
-            <div>
-              <span className="text-[10px] uppercase font-semibold text-slate-400">Valuation</span>
-              <div className="text-sm font-bold text-slate-200 mt-0.5">{p3.pillar_score}/100</div>
-              <span className={`text-[10px] font-medium ${getTierColor(p3.risk_level).text}`}>{p3.risk_level}</span>
+            <div className="min-w-[82px]">
+              <span className="text-[10px] uppercase font-semibold text-slate-400 block">Valuation</span>
+              <div className="text-sm font-bold text-slate-200 mt-0.5 whitespace-nowrap tabular-nums">{p3.pillar_score}/100</div>
+              <span className={`text-[10px] font-medium block ${getTierColor(p3.risk_level).text}`}>{p3.risk_level}</span>
             </div>
-            <div>
-              <span className="text-[10px] uppercase font-semibold text-slate-400">Quality</span>
-              <div className="text-sm font-bold text-slate-200 mt-0.5">{p4.pillar_score}/100</div>
-              <span className={`text-[10px] font-medium ${getTierColor(p4.risk_level).text}`}>{p4.risk_level}</span>
+            <div className="min-w-[82px]">
+              <span className="text-[10px] uppercase font-semibold text-slate-400 block">Quality</span>
+              <div className="text-sm font-bold text-slate-200 mt-0.5 whitespace-nowrap tabular-nums">{p4.pillar_score}/100</div>
+              <span className={`text-[10px] font-medium block ${getTierColor(p4.risk_level).text}`}>{p4.risk_level}</span>
             </div>
           </div>
         </div>
@@ -495,7 +495,7 @@ export const RiskIntelligenceView: React.FC<RiskIntelligenceViewProps> = ({
           <div className="flex items-center gap-2">
             <Sparkles className="h-4 w-4 text-gold-accent" />
             <h3 className="text-xs font-bold text-white uppercase tracking-wider">
-              Institutional AI Watchpoints (Gemini 3.8 Flash RAG)
+              Institutional AI Watchpoints (Gemini 2.5 Flash RAG)
             </h3>
           </div>
           <span className="text-[10px] font-medium text-slate-400">

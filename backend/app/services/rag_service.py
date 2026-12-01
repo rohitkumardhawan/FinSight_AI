@@ -3,10 +3,11 @@ FinSight AI — Institutional RAG Intelligence Service
 ===================================================
 Generates grounded semantic chunks, computes 3072-dimensional vector embeddings
 via Google GenAI (`gemini-embedding-001`), indexes chunks into Neon PostgreSQL
-(`pgvector` HNSW index), and performs grounded Q&A with `gemini-3.8-flash`.
+(`pgvector` HNSW index), and performs grounded Q&A with `gemini-2.5-flash`.
 """
 
 from typing import List, Dict, Any, Optional
+import re
 import logging
 from sqlalchemy.orm import Session
 from sqlalchemy import select, text
@@ -140,6 +141,27 @@ def _build_deterministic_executive_summary(
     return "\n".join(lines)
 
 
+def _extract_requested_fiscal_years(question: str) -> List[int]:
+    """Extracts explicit fiscal years (e.g. FY2025, FY25, 2025) mentioned in user question."""
+    q = (question or "").strip()
+    years: List[int] = []
+    seen = set()
+
+    for m in re.finditer(r"\b(?:fy\s*[-']?)?(20\d{2})\b", q, re.IGNORECASE):
+        yr = int(m.group(1))
+        if yr not in seen:
+            seen.add(yr)
+            years.append(yr)
+
+    for m in re.finditer(r"\bfy\s*[-']?(\d{2})\b", q, re.IGNORECASE):
+        yr = 2000 + int(m.group(1))
+        if yr not in seen:
+            seen.add(yr)
+            years.append(yr)
+
+    return years
+
+
 def _build_deterministic_answer(
     company: Company,
     periods: List[FinancialPeriod],
@@ -158,8 +180,30 @@ def _build_deterministic_answer(
         if getattr(p, "statement_type", "") != "quarterly"
         and (not getattr(p, "fiscal_period", "") or not getattr(p, "fiscal_period", "").startswith("Q"))
     ]
+    annual_periods.sort(key=lambda p: getattr(p, "fiscal_year", 0) or 0)
+
+    requested_years = _extract_requested_fiscal_years(question)
     latest_p = annual_periods[-1] if annual_periods else (periods[-1] if periods else None)
     prev_p = annual_periods[-2] if len(annual_periods) >= 2 else None
+    missing_req_note = ""
+
+    if requested_years:
+        req_yr = requested_years[-1]
+        matched_idx = next(
+            (i for i, p in enumerate(annual_periods) if getattr(p, "fiscal_year", None) == req_yr),
+            None,
+        )
+        if matched_idx is not None:
+            latest_p = annual_periods[matched_idx]
+            prev_p = annual_periods[matched_idx - 1] if matched_idx > 0 else None
+        else:
+            avail_labels = [p.fiscal_period or f"FY{p.fiscal_year}" for p in annual_periods if p.fiscal_year]
+            return (
+                f"### Requested Fiscal Period Not Available: FY{req_yr}\n"
+                f"**{company_name} ({symbol})** does not have stored financial statements for **FY{req_yr}**.\n\n"
+                f"**Available Annual Periods:** {', '.join(avail_labels) if avail_labels else 'None'}"
+            )
+
     m_latest = latest_p.metrics_json or {} if latest_p else {}
     m_prev = prev_p.metrics_json or {} if prev_p else {}
 
@@ -669,6 +713,15 @@ async def ask_company_question(
             f"Total Debt={tot_debt_s}, Net Debt={net_debt_s}, D/E={de_s}, Current Ratio={cr_s}"
         )
 
+    # Compute period-filtered SQL emphasis so Gemini & fallback focus on requested fiscal years
+    requested_years = _extract_requested_fiscal_years(question)
+    if requested_years:
+        sql_facts_lines_focus = [
+            f"USER REQUESTED FISCAL YEAR(S): {', '.join(f'FY{y}' for y in requested_years)}"
+        ]
+    else:
+        sql_facts_lines_focus = []
+
     if risk_summary_text:
         sql_facts_lines.append("")
         sql_facts_lines.append(risk_summary_text)
@@ -677,7 +730,7 @@ async def ask_company_question(
         sql_facts_lines.append("")
         sql_facts_lines.append(dcf_summary_text)
 
-    sql_facts_block = "\n".join(sql_facts_lines)
+    sql_facts_block = "\n".join(sql_facts_lines_focus + sql_facts_lines)
 
     # 4. Assemble context and citations
     context_blocks = [sql_facts_block]
@@ -707,14 +760,14 @@ async def ask_company_question(
         history_lines.append("")
     history_block = "\n".join(history_lines) if history_lines else ""
 
-    # 6. Synthesize answer with Gemini (gemini-2.5-flash with gemini-2.0-flash fallback)
+    # 6. Synthesize answer with Gemini (valid GA Gemini Flash models)
     system_instruction = (
         "You are an Institutional Equity Research Analyst for FinSight AI.\n"
         "Your task is to answer user inquiries about company performance, valuation, cash flow, debt/liquidity, risks, and projections.\n"
         "RULES:\n"
         "1. Ground your answer STRICTLY on the provided factual context and financial metrics.\n"
-        "2. Directly address the user's specific question (e.g. valuation, DCF assumptions, risks, cash flows, peers, what-if scenarios) without dumping a generic 5-section executive summary unless the user asked for a general overview.\n"
-        "3. Never invent or hallucinate figures. If numbers are not in the context, explicitly state they are not reported.\n"
+        "2. Directly address the user's specific question and exact fiscal year requested (e.g. if FY2025 is asked, cite FY2025 rather than FY2026) without dumping a generic overview.\n"
+        "3. Never invent or hallucinate figures. If the requested year or metric is not in the context, explicitly state it is not reported.\n"
         "4. Always use the formatted currency figures (e.g. ₹ Cr for INR or $B/$M for USD) and metric ratios.\n"
         "5. Structure with clear Markdown (concise bullet points, bold headers, and key ratios)."
     )
@@ -727,7 +780,7 @@ async def ask_company_question(
         f"ANALYST RESPONSE:"
     )
 
-    CANDIDATE_MODELS = ["gemini-3.8-flash"]
+    CANDIDATE_MODELS = ["gemini-2.5-flash", "gemini-flash-latest", "gemini-2.0-flash"]
     answer_text = ""
     active_model = "deterministic-research-analyst"
     ai_mode = "fallback"

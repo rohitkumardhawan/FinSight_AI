@@ -425,7 +425,14 @@ def calculate_recommendation(
     sh_pat = ownership_data.get("shareholding_pattern") or {}
     insiders_pct = _clean_num(sh_pat.get("promoters_insiders_pct"))
     institutions_pct = _clean_num(sh_pat.get("institutions_pct"))
-    combined_strong_hands = (insiders_pct or 0.0) + (institutions_pct or 0.0) if (insiders_pct is not None or institutions_pct is not None) else None
+    has_sh_data = sh_pat.get("has_data") if "has_data" in sh_pat else (
+        (insiders_pct or 0.0) > 0 or (institutions_pct or 0.0) > 0
+    )
+    combined_strong_hands = (
+        (insiders_pct or 0.0) + (institutions_pct or 0.0)
+        if has_sh_data and (insiders_pct is not None or institutions_pct is not None)
+        else None
+    )
     holding_score = _score_by_bands(combined_strong_hands, [(65.0, 88.0), (50.0, 76.0), (35.0, 62.0), (20.0, 48.0)], 56.0)
 
     insider_sig = (ownership_data.get("insider_summary") or {}).get("net_signal") or "Neutral"

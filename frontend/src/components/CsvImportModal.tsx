@@ -16,7 +16,7 @@ import {
   HelpCircle
 } from 'lucide-react';
 import { API_BASE } from '@/lib/api';
-import { invalidateCompanyCache } from '@/lib/dataCache';
+import { cachedFetchJson, invalidateCompanyCache } from '@/lib/dataCache';
 
 export interface CsvPreviewRow {
   row_number: number;
@@ -81,6 +81,7 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
   const [showRawInput, setShowRawInput] = useState<boolean>(false);
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const [loadingPreview, setLoadingPreview] = useState<boolean>(false);
+  const [downloadingTemplate, setDownloadingTemplate] = useState<boolean>(false);
   const [importing, setImporting] = useState<boolean>(false);
   const [previewData, setPreviewData] = useState<CsvPreviewResponse | null>(null);
   const [overwriteDuplicates, setOverwriteDuplicates] = useState<boolean>(true);
@@ -97,32 +98,72 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
 
   if (!isOpen) return null;
 
-  // 1. Download CSV Template
-  const handleDownloadTemplate = () => {
-    const templateTypeMap: Record<string, string> = {
-      annual_combined: 'combined',
-      income_statement: 'income_statement',
-      balance_sheet: 'balance_sheet',
-      cash_flow: 'cash_flow',
-    };
-    const queryType = templateTypeMap[statementType] || 'combined';
-    window.open(`${API_BASE}/statements/csv-template?type=${queryType}`, '_blank');
+  // Resolve real company ID or symbol when modal opens from tabs passing companyId=0
+  const resolveCompanyTarget = async (): Promise<string | number> => {
+    if (companyId && companyId > 0) return companyId;
+    if (companyTicker) {
+      try {
+        const analysis = await cachedFetchJson<any>(
+          `${API_BASE}/companies/${encodeURIComponent(companyTicker)}/analysis`,
+          { timeoutMs: 12000 }
+        );
+        if (analysis?.company_id && Number(analysis.company_id) > 0) {
+          return Number(analysis.company_id);
+        }
+      } catch {
+        // Backend /csv-preview also resolves symbol directly
+      }
+      return encodeURIComponent(companyTicker);
+    }
+    throw new Error('No active company selected for CSV/Excel import.');
   };
 
-  // 2. Process CSV File / Text for Preview
+  // 1. Direct Blob Attachment Download for CSV Template (no popup window)
+  const handleDownloadTemplate = async () => {
+    if (downloadingTemplate) return;
+    setDownloadingTemplate(true);
+    try {
+      const templateTypeMap: Record<string, string> = {
+        annual_combined: 'combined',
+        income_statement: 'income_statement',
+        balance_sheet: 'balance_sheet',
+        cash_flow: 'cash_flow',
+      };
+      const queryType = templateTypeMap[statementType] || 'combined';
+      const url = `${API_BASE}/statements/csv-template?type=${queryType}`;
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`Template download failed (${res.status})`);
+      const blob = await res.blob();
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = objUrl;
+      a.download = `finsight_${queryType}_template.csv`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(objUrl);
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'Failed to download CSV template.');
+    } finally {
+      setDownloadingTemplate(false);
+    }
+  };
+
+  // 2. Process CSV / Excel File or Text for Preview
   const handleParsePreview = async (csvPayload: { file?: File; text?: string }) => {
     setLoadingPreview(true);
     setErrorMessage(null);
     setImportResult(null);
 
     try {
+      const targetRef = await resolveCompanyTarget();
       let response: Response;
 
       if (csvPayload.file) {
         const formData = new FormData();
         formData.append('file', csvPayload.file);
         response = await fetch(
-          `${API_BASE}/companies/${companyId}/statements/csv-preview?default_statement_type=${statementType}`,
+          `${API_BASE}/companies/${targetRef}/statements/csv-preview?default_statement_type=${statementType}`,
           {
             method: 'POST',
             body: formData,
@@ -130,7 +171,7 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
         );
       } else if (csvPayload.text) {
         response = await fetch(
-          `${API_BASE}/companies/${companyId}/statements/csv-preview?default_statement_type=${statementType}`,
+          `${API_BASE}/companies/${targetRef}/statements/csv-preview?default_statement_type=${statementType}`,
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -194,8 +235,11 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
     setErrorMessage(null);
 
     try {
+      const targetRef = previewData.company_id && previewData.company_id > 0
+        ? previewData.company_id
+        : await resolveCompanyTarget();
       const response = await fetch(
-        `${API_BASE}/companies/${companyId}/statements/csv-import`,
+        `${API_BASE}/companies/${targetRef}/statements/csv-import`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -356,7 +400,7 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
                   type="file"
                   ref={fileInputRef}
                   onChange={handleFileChange}
-                  accept=".csv"
+                  accept=".csv,.xlsx,.xlsm"
                   className="hidden"
                 />
                 <div className="flex flex-col items-center justify-center gap-2">
@@ -364,7 +408,7 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
                     <UploadCloud className="h-6 w-6 text-gold-400" />
                   </div>
                   <div className="text-sm font-semibold text-white">
-                    {file ? file.name : 'Click to browse or drag and drop your CSV file here'}
+                    {file ? file.name : 'Click to browse or drag and drop your CSV / Excel (.xlsx) file here'}
                   </div>
                   <p className="text-xs text-slate-400">
                     Supports standard format with columns: <code className="text-gold-400/90 font-mono">fiscal_year, fiscal_period, revenue...</code>

@@ -9,6 +9,7 @@ Strict 10-second timeout with deterministic try/except error shielding.
 
 import re
 import logging
+from datetime import datetime, timezone
 from typing import List, Dict, Any, Optional
 import httpx
 from bs4 import BeautifulSoup
@@ -42,6 +43,107 @@ def _parse_val(raw_text: str) -> Optional[float]:
         return None
 
 
+def _fetch_screener_html(clean_sym: str, marker: str = "profit-loss") -> str:
+    """Fetches consolidated (fallback standalone) HTML from Screener.in for an Indian symbol."""
+    if not clean_sym:
+        return ""
+    urls = [
+        f"https://www.screener.in/company/{clean_sym}/consolidated/",
+        f"https://www.screener.in/company/{clean_sym}/",
+    ]
+    with httpx.Client(timeout=4.5, headers=HEADERS, follow_redirects=True) as client:
+        for url in urls:
+            try:
+                resp = client.get(url)
+                if resp.status_code == 200 and marker in resp.text:
+                    return resp.text
+            except Exception as ex:
+                logger.debug(f"Screener fetch attempt for {url} encountered: {ex}")
+    return ""
+
+
+def fetch_screener_shareholding(symbol: str) -> Optional[Dict[str, Any]]:
+    """
+    Fetches the latest NSE quarterly Shareholding Pattern (Promoters, FIIs, DIIs, Govt, Public)
+    from Screener.in when Yahoo Finance returns 0% on cloud IPs for Indian stocks.
+    """
+    clean_sym = symbol.replace(".NS", "").replace(".BO", "").strip().upper()
+    html_text = _fetch_screener_html(clean_sym, marker='id="shareholding"')
+    if not html_text:
+        return None
+
+    try:
+        soup = BeautifulSoup(html_text, "html.parser")
+        sec = soup.find("section", id="shareholding")
+        if not sec:
+            return None
+        table = sec.find("table")
+        if not table:
+            return None
+
+        thead = table.find("thead")
+        headers = [th.get_text(" ", strip=True) for th in (thead.find_all("th") if thead else [])]
+        as_of_label = headers[-1] if len(headers) > 1 else None
+
+        promoters: Optional[float] = None
+        fiis: Optional[float] = None
+        diis: Optional[float] = None
+        govt: Optional[float] = None
+        public_pct: Optional[float] = None
+
+        tbody = table.find("tbody") or table
+        for tr in tbody.find_all("tr"):
+            cells = tr.find_all(["td", "th"])
+            if len(cells) < 2:
+                continue
+            label = cells[0].get_text(" ", strip=True).replace("+", "").strip().lower()
+            # Take latest non-empty value from right to left
+            latest_val: Optional[float] = None
+            for cell in reversed(cells[1:]):
+                parsed = _parse_val(cell.get_text(strip=True))
+                if parsed is not None:
+                    latest_val = parsed
+                    break
+            if latest_val is None:
+                continue
+
+            if "promoter" in label and promoters is None:
+                promoters = latest_val
+            elif "fii" in label and fiis is None:
+                fiis = latest_val
+            elif "dii" in label and diis is None:
+                diis = latest_val
+            elif ("government" in label or "govt" in label) and govt is None:
+                govt = latest_val
+            elif "public" in label and public_pct is None:
+                public_pct = latest_val
+
+        if promoters is None and fiis is None and diis is None and public_pct is None:
+            return None
+
+        inst_parts = [v for v in (fiis, diis, govt) if v is not None]
+        institutions = round(sum(inst_parts), 2) if inst_parts else None
+        promoters_val = round(promoters, 2) if promoters is not None else 0.0
+        inst_val = max(0.0, min(100.0, institutions or 0.0))
+        if promoters_val + inst_val > 100.0:
+            inst_val = round(max(0.0, 100.0 - promoters_val), 2)
+        pub_val = round(public_pct, 2) if public_pct is not None else round(max(0.0, 100.0 - promoters_val - inst_val), 2)
+
+        return {
+            "promoters_insiders_pct": promoters_val,
+            "institutions_pct": inst_val,
+            "fii_pct": round(fiis, 2) if fiis is not None else None,
+            "dii_pct": round(diis, 2) if diis is not None else None,
+            "public_retail_pct": max(0.0, min(100.0, pub_val)),
+            "as_of": as_of_label,
+            "source": "Screener.in (NSE SHP)",
+            "has_data": True,
+        }
+    except Exception as exc:
+        logger.debug(f"Screener shareholding parse error for {clean_sym}: {exc}")
+        return None
+
+
 def fetch_screener_10y_periods(symbol: str) -> List[FinancialPeriodRecord]:
     """
     Scrapes 10-year consolidated (fallback standalone) P&L, Balance Sheet, and Cash Flow
@@ -49,24 +151,7 @@ def fetch_screener_10y_periods(symbol: str) -> List[FinancialPeriodRecord]:
     Returns normalized FinancialPeriodRecord instances for FY2017–FY2026.
     """
     clean_sym = symbol.replace(".NS", "").replace(".BO", "").strip().upper()
-    if not clean_sym:
-        return []
-
-    urls = [
-        f"https://www.screener.in/company/{clean_sym}/consolidated/",
-        f"https://www.screener.in/company/{clean_sym}/",
-    ]
-
-    html_text = ""
-    with httpx.Client(timeout=4.5, headers=HEADERS, follow_redirects=True) as client:
-        for url in urls:
-            try:
-                resp = client.get(url)
-                if resp.status_code == 200 and "profit-loss" in resp.text:
-                    html_text = resp.text
-                    break
-            except Exception as ex:
-                logger.debug(f"Screener fetch attempt for {url} encountered: {ex}")
+    html_text = _fetch_screener_html(clean_sym, marker="profit-loss")
 
     if not html_text:
         logger.warning(f"Could not retrieve Screener 10Y data for {clean_sym}")
@@ -128,35 +213,47 @@ def fetch_screener_10y_periods(symbol: str) -> List[FinancialPeriodRecord]:
             return []
 
         # 2. Build canonical FinancialPeriodRecord instances
+        cur_yr = datetime.now(timezone.utc).year
+        min_yr, max_yr = cur_yr - 12, cur_yr + 1
         records: List[FinancialPeriodRecord] = []
         for yr in sorted(yearly_data.keys()):
-            if yr < 2017 or yr > 2026:
+            if yr < min_yr or yr > max_yr:
                 continue
 
             d = yearly_data[yr]
-            # Monetary fields in Screener are in ₹ Crores -> multiply by 1e7 for raw INR
-            sales_cr = d.get("sales") or d.get("revenue")
-            rev = round(sales_cr * 1e7, 2) if sales_cr is not None else None
+            # Detect Screener Bank/Finance P&L structure ("financing profit" instead of "operating profit")
+            is_bank_table = ("financing profit" in d) or ("sales" not in d and "revenue" in d and "interest" in d and "operating profit" not in d)
 
+            sales_cr = d.get("sales") if d.get("sales") is not None else d.get("revenue")
+            oth_inc_cr = d.get("other income")
+            interest_cr = d.get("interest")
             exp_cr = d.get("expenses")
-            op_exp = round(exp_cr * 1e7, 2) if exp_cr is not None else None
-
-            # Screener's "Operating Profit" is EBITDA (before D&A).
-            # Subtracting Depreciation gives true EBIT / Operating Income.
             op_prof_cr = d.get("operating profit")
             depr_cr = d.get("depreciation")
-            depr = round(depr_cr * 1e7, 2) if depr_cr is not None else None
 
-            ebitda = round(op_prof_cr * 1e7, 2) if op_prof_cr is not None else None
-            op_inc = round((op_prof_cr - (depr_cr or 0.0)) * 1e7, 2) if op_prof_cr is not None else None
-            ebit = op_inc
+            if is_bank_table and sales_cr is not None:
+                # Match Yahoo/IFRS Total Revenue for Banks = Net Interest Income + Non-Interest Income
+                net_banking_cr = sales_cr - (interest_cr or 0.0) + (oth_inc_cr or 0.0)
+                rev = round(net_banking_cr * 1e7, 2)
+                op_exp = round(exp_cr * 1e7, 2) if exp_cr is not None else None
+                depr = round(depr_cr * 1e7, 2) if depr_cr is not None else None
+                op_inc = None
+                ebit = None
+                ebitda = None
+                opm_pct = None
+            else:
+                rev = round(sales_cr * 1e7, 2) if sales_cr is not None else None
+                op_exp = round(exp_cr * 1e7, 2) if exp_cr is not None else None
+                depr = round(depr_cr * 1e7, 2) if depr_cr is not None else None
+                # Screener's "Operating Profit" is EBITDA (before D&A); subtracting Depreciation gives EBIT
+                ebitda = round(op_prof_cr * 1e7, 2) if op_prof_cr is not None else None
+                op_inc = round((op_prof_cr - (depr_cr or 0.0)) * 1e7, 2) if op_prof_cr is not None else None
+                ebit = op_inc
+                opm_pct = d.get("opm %")
+                if opm_pct is None and op_inc is not None and rev and rev > 0:
+                    opm_pct = round((op_inc / rev) * 100.0, 2)
 
-            opm_pct = d.get("opm %")
-
-            oth_inc_cr = d.get("other income")
             oth_inc = round(oth_inc_cr * 1e7, 2) if oth_inc_cr is not None else None
-
-            interest_cr = d.get("interest")
             interest = round(interest_cr * 1e7, 2) if interest_cr is not None else None
 
             pbt_cr = d.get("profit before tax")
@@ -170,12 +267,18 @@ def fetch_screener_10y_periods(symbol: str) -> List[FinancialPeriodRecord]:
             # EPS is already in ₹ per share (do not multiply by 1e7)
             eps = d.get("eps in rs") or d.get("eps")
 
-            # Balance sheet
+            # Balance sheet (reconciling A = L + E + MI without Screener's "Total Liabilities == Total Assets" bug)
             fixed_assets_cr = d.get("fixed assets")
             net_ppe = round(fixed_assets_cr * 1e7, 2) if fixed_assets_cr is not None else None
 
             investments_cr = d.get("investments")
             investments = round(investments_cr * 1e7, 2) if investments_cr is not None else None
+
+            other_assets_cr = d.get("other assets")
+            other_assets = round(other_assets_cr * 1e7, 2) if other_assets_cr is not None else None
+            receivables = round(d["receivables"] * 1e7, 2) if d.get("receivables") is not None else None
+            inventory = round(d["inventories"] * 1e7, 2) if d.get("inventories") is not None else None
+            cash = round(d["cash equivalents"] * 1e7, 2) if d.get("cash equivalents") is not None else None
 
             tot_assets_cr = d.get("total assets")
             tot_assets = round(tot_assets_cr * 1e7, 2) if tot_assets_cr is not None else None
@@ -183,17 +286,36 @@ def fetch_screener_10y_periods(symbol: str) -> List[FinancialPeriodRecord]:
             borrowings_cr = d.get("borrowings")
             tot_debt = round(borrowings_cr * 1e7, 2) if borrowings_cr is not None else None
 
-            tot_liab_cr = d.get("total liabilities")
-            tot_liab = round(tot_liab_cr * 1e7, 2) if tot_liab_cr is not None else None
+            other_liab_cr = d.get("other liabilities")
+            other_liab = round(other_liab_cr * 1e7, 2) if other_liab_cr is not None else None
+
+            min_int_cr = d.get("minority interest")
+            min_int = round(min_int_cr * 1e7, 2) if min_int_cr is not None else None
 
             equity_cap_cr = d.get("equity capital")
             reserves_cr = d.get("reserves")
             tot_equity = None
-            if equity_cap_cr is not None and reserves_cr is not None:
-                tot_equity = round((equity_cap_cr + reserves_cr) * 1e7, 2)
+            if equity_cap_cr is not None or reserves_cr is not None:
+                tot_equity = round(((equity_cap_cr or 0.0) + (reserves_cr or 0.0)) * 1e7, 2)
 
-            # Cash flow
-            cfo_cr = d.get("cash from operating activity") or d.get("cfo")
+            # Screener's "Total Liabilities" row includes Equity Capital + Reserves (= Total Assets).
+            # True Total Liabilities (excluding Equity) = Borrowings + Other Liabilities (or Assets - Equity - MI).
+            raw_screener_tl_cr = d.get("total liabilities")
+            if tot_debt is not None or other_liab is not None:
+                tot_liab = round((tot_debt or 0.0) + (other_liab or 0.0), 2)
+                if tot_assets is not None and tot_equity is not None:
+                    expected_tl = round(max(0.0, tot_assets - tot_equity - (min_int or 0.0)), 2)
+                    if abs(tot_liab - expected_tl) > max(1e5, 0.02 * tot_assets):
+                        tot_liab = expected_tl
+            elif tot_assets is not None and tot_equity is not None:
+                tot_liab = round(max(0.0, tot_assets - tot_equity - (min_int or 0.0)), 2)
+            elif raw_screener_tl_cr is not None and tot_assets_cr is not None and abs(raw_screener_tl_cr - tot_assets_cr) > 0.02 * max(1.0, tot_assets_cr):
+                tot_liab = round(raw_screener_tl_cr * 1e7, 2)
+            else:
+                tot_liab = None
+
+            # Cash flow (strictly from reported rows, NEVER fabricate CapEx from depr * 0.85)
+            cfo_cr = d.get("cash from operating activity") if d.get("cash from operating activity") is not None else d.get("cfo")
             cfo = round(cfo_cr * 1e7, 2) if cfo_cr is not None else None
 
             cfi_cr = d.get("cash from investing activity")
@@ -205,14 +327,17 @@ def fetch_screener_10y_periods(symbol: str) -> List[FinancialPeriodRecord]:
             net_cf_cr = d.get("net cash flow")
             net_change_cash = round(net_cf_cr * 1e7, 2) if net_cf_cr is not None else None
 
-            # Free Cash Flow & CapEx exact reconciliation: OCF - CapEx == FCF
             fcf_cr = d.get("free cash flow")
-            if fcf_cr is not None:
+            capex_cr = d.get("fixed assets purchased") or d.get("purchase of fixed assets")
+            if capex_cr is not None:
+                capex = round(abs(capex_cr) * 1e7, 2)
+                fcf = round(cfo - capex, 2) if cfo is not None else (round(fcf_cr * 1e7, 2) if fcf_cr is not None else None)
+            elif fcf_cr is not None:
                 fcf = round(fcf_cr * 1e7, 2)
-                capex = round(cfo - fcf, 2) if cfo is not None else None
+                capex = round(max(0.0, cfo - fcf), 2) if cfo is not None else None
             else:
-                capex = round(abs(cfi), 2) if cfi is not None else (round(depr * 0.85, 2) if depr is not None else None)
-                fcf = round(cfo - capex, 2) if (cfo is not None and capex is not None) else None
+                capex = None
+                fcf = None
 
             rec = FinancialPeriodRecord(
                 fiscal_year=yr,
@@ -232,8 +357,14 @@ def fetch_screener_10y_periods(symbol: str) -> List[FinancialPeriodRecord]:
                 net_income=net_inc,
                 eps=eps,
                 total_assets=tot_assets,
+                cash_and_equivalents=cash,
+                receivables=receivables,
+                inventory=inventory,
+                other_non_current_assets=other_assets,
                 total_liabilities=tot_liab,
                 total_debt=tot_debt,
+                other_liabilities=other_liab,
+                minority_interest=min_int,
                 total_equity=tot_equity,
                 net_ppe=net_ppe,
                 investments=investments,

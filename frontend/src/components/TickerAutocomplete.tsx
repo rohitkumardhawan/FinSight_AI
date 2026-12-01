@@ -321,8 +321,8 @@ export const TickerAutocomplete: React.FC<TickerAutocompleteProps> = ({
           }}
           onFocus={() => setIsOpen(true)}
           onKeyDown={handleKeyDown}
-          placeholder={selectedTicker ? `${selectedTicker} — ${selectedName || 'Selected'}` : placeholder}
-          className="w-full bg-[#0B0E14] border border-white/[0.08] focus:border-gold-500/60 rounded-xl pl-10 pr-20 py-2.5 text-xs text-white placeholder-slate-400 focus:outline-none focus:ring-1 focus:ring-gold-500/30 transition-all font-medium"
+          placeholder={selectedTicker ? (selectedName && selectedName !== selectedTicker ? selectedName : `Selected: ${selectedTicker}`) : placeholder}
+          className="w-full bg-[#0B0E14] border border-white/[0.08] focus:border-gold-500/60 rounded-xl pl-10 pr-28 sm:pr-32 py-2.5 text-xs text-white placeholder-slate-400 truncate focus:outline-none focus:ring-1 focus:ring-gold-500/30 transition-all font-medium"
         />
 
         <div className="absolute right-3 top-1/2 -translate-y-1/2 flex items-center gap-1.5">
