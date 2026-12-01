@@ -12,6 +12,7 @@ import { DcfValuationView } from '@/components/DcfValuationView';
 import { RiskIntelligenceView } from '@/components/RiskIntelligenceView';
 import { ResearchReportsView } from '@/components/ResearchReportsView';
 import { CompanyCompareView } from '@/components/CompanyCompareView';
+import { VerdictOwnershipView } from '@/components/VerdictOwnershipView';
 import { CsvImportModal } from '@/components/CsvImportModal';
 import { API_BASE, API_BASE_URL } from '@/lib/api';
 
@@ -211,6 +212,12 @@ function MainDashboardContent() {
               symbolOrId={currentTicker}
               currentTab={activeSection}
               onRefresh={() => setCurrentTicker((t) => t)}
+              onSelectTicker={handleSelectTicker}
+            />
+          ) : activeSection === 'recommendation' || activeSection === 'ownership' ? (
+            /* Quantitative Verdict & Ownership Activity */
+            <VerdictOwnershipView
+              ticker={currentTicker}
               onSelectTicker={handleSelectTicker}
             />
           ) : activeSection === 'compare' ? (

@@ -27,11 +27,13 @@ import {
   Star,
   Newspaper,
   Clock,
-  RotateCcw
+  RotateCcw,
+  Award
 } from 'lucide-react';
 import { ChartRevenue } from '@/components/ChartRevenue';
 import { ChartProfitability } from '@/components/ChartProfitability';
 import { PeriodFilterBar, EmptyPeriodSelectionFallback, ALL_YEARS, extractYear, isAnnualPeriod } from '@/components/PeriodFilterBar';
+import { getRatingBadgeStyles } from '@/components/VerdictOwnershipView';
 import { API_BASE } from '@/lib/api';
 import { cachedFetchJson, peekCachedJson, invalidateCompanyCache } from '@/lib/dataCache';
 import {
@@ -1495,8 +1497,73 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
   };
 
   // 5. STANDARD EXECUTIVE OVERVIEW WORKSPACE (?tab=overview)
+  const renderCompactVerdictBanner = () => {
+    const ov = data?.overview_verdict;
+    const verdict = ov?.verdict || data?.verdict;
+    const score = ov?.score ?? data?.score;
+    if (!verdict || score == null) return null;
+
+    const badgeStyles = getRatingBadgeStyles(verdict);
+    const dcfIv = ov?.dcf_intrinsic_value;
+    const dcfUpside = ov?.dcf_upside_pct;
+    const streetMean = ov?.street_target_mean ?? quote?.targetMeanPrice;
+
+    return (
+      <div className="bg-[#11141B] border border-white/[0.08] rounded-xl px-4 py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3 shadow-[0_1px_0_0_rgba(255,255,255,0.04)_inset]">
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex items-center gap-2">
+            <Award className={`h-4 w-4 ${badgeStyles.text}`} />
+            <span className="text-[11px] font-mono uppercase tracking-wider text-slate-400">
+              Quant Verdict
+            </span>
+          </div>
+          <span
+            className={`px-3 py-1 rounded-full text-xs font-mono font-bold border ${badgeStyles.pill}`}
+          >
+            {verdict}
+          </span>
+          <span className="px-2.5 py-1 rounded-lg bg-[#0C0E14] border border-white/[0.06] text-xs font-mono text-white tabular-nums">
+            Score: <strong>{Number(score).toFixed(1)}</strong>/100
+          </span>
+          {dcfIv != null && (
+            <span className="text-xs font-mono text-slate-300 tabular-nums">
+              DCF Fair Value:{' '}
+              <strong className="text-sky-400">{formatPerShare(dcfIv, currency)}</strong>
+              {dcfUpside != null && (
+                <span className={`ml-1.5 ${dcfUpside >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                  ({dcfUpside >= 0 ? '+' : ''}
+                  {Number(dcfUpside).toFixed(1)}%)
+                </span>
+              )}
+            </span>
+          )}
+          {streetMean != null && (
+            <span className="text-xs font-mono text-slate-300 tabular-nums">
+              • Street Target:{' '}
+              <strong className="text-amber-300">{formatPerShare(streetMean, currency)}</strong>
+            </span>
+          )}
+        </div>
+
+        <button
+          type="button"
+          onClick={() =>
+            router.push(`/company/${encodeURIComponent(symbol || symbolOrId)}?tab=recommendation`)
+          }
+          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-sky-500/10 hover:bg-sky-500/20 text-sky-400 border border-sky-500/30 text-xs font-semibold transition-all self-start lg:self-auto"
+        >
+          <span>View Full Verdict & Ownership</span>
+          <ChevronRight className="h-3.5 w-3.5" />
+        </button>
+      </div>
+    );
+  };
+
   const renderOverviewWorkspace = () => (
     <div className="space-y-6">
+      {/* 1b. COMPACT QUANTITATIVE VERDICT BANNER */}
+      {renderCompactVerdictBanner()}
+
       {/* 2. INSTITUTIONAL KPI SUMMARY STRIP (5-Tile Ribbon) */}
       {kpis.length > 0 && (
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">

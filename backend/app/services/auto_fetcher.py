@@ -971,6 +971,13 @@ def fetch_company_data(symbol: str) -> ParsedCompanyDataset:
         "current_price": current_price,
         "trailing_pe": trailing_pe,
         "market_cap": market_cap,
+        "recommendationKey": info.get("recommendationKey"),
+        "numberOfAnalystOpinions": info.get("numberOfAnalystOpinions"),
+        "targetMeanPrice": info.get("targetMeanPrice"),
+        "targetHighPrice": info.get("targetHighPrice"),
+        "targetLowPrice": info.get("targetLowPrice"),
+        "heldPercentInsiders": info.get("heldPercentInsiders"),
+        "heldPercentInstitutions": info.get("heldPercentInstitutions"),
         "historical_10y_synced": historical_10y_synced,
         "price_history": price_history,
         "fetched_at": datetime.utcnow().isoformat()

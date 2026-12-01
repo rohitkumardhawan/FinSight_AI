@@ -11,6 +11,7 @@ import { DcfValuationView } from '@/components/DcfValuationView';
 import { RiskIntelligenceView } from '@/components/RiskIntelligenceView';
 import { ResearchReportsView } from '@/components/ResearchReportsView';
 import { CompanyCompareView } from '@/components/CompanyCompareView';
+import { VerdictOwnershipView } from '@/components/VerdictOwnershipView';
 import { ModulePlaceholder } from '@/components/ModulePlaceholder';
 import { CsvImportModal } from '@/components/CsvImportModal';
 
@@ -84,6 +85,11 @@ function CompanyDetailContent() {
             <CompanyDashboardView
               symbolOrId={symbol}
               currentTab={activeSection}
+              onSelectTicker={handleSelectTicker}
+            />
+          ) : activeSection === 'recommendation' || activeSection === 'ownership' ? (
+            <VerdictOwnershipView
+              ticker={symbol}
               onSelectTicker={handleSelectTicker}
             />
           ) : activeSection === 'compare' ? (

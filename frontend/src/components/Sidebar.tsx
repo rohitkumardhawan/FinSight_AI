@@ -14,6 +14,7 @@ import {
   TrendingUp,
   Scale,
   Star,
+  Award,
   X
 } from 'lucide-react';
 
@@ -26,6 +27,7 @@ export interface NavItem {
 
 export const NAV_ITEMS: NavItem[] = [
   { id: 'overview', name: 'Overview', icon: LayoutDashboard, isReady: true },
+  { id: 'recommendation', name: 'Verdict & Ownership', icon: Award, isReady: true },
   { id: 'company-analysis', name: 'Company Analysis', icon: Building2, isReady: true },
   { id: 'compare', name: 'Compare Equities', icon: Scale, isReady: true },
   { id: 'financial-statements', name: 'Financial Statements', icon: FileSpreadsheet, isReady: true },
@@ -157,6 +159,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             const Icon = item.icon;
             const isActive =
               activeSection === item.id ||
+              (item.id === 'recommendation' && (activeSection === 'recommendation' || activeSection === 'ownership')) ||
               (item.id === 'dcf' && activeSection === 'dcf-valuation') ||
               (item.id === 'risk' && activeSection === 'risk-intelligence') ||
               (item.id === 'reports' && activeSection === 'research-reports') ||

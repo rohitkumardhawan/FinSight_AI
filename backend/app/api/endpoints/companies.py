@@ -32,6 +32,8 @@ from app.services.excel_exporter import generate_financial_model_xlsx
 from app.services.csv_exporter import generate_company_dataset_csv
 from app.services.peer_engine import get_sector_peers
 from app.services.news_engine import get_company_news
+from app.services.ownership_engine import get_company_ownership, _OWNERSHIP_CACHE
+from app.services.recommendation_engine import calculate_recommendation, _RECOMMENDATION_CACHE
 
 logger = logging.getLogger(__name__)
 
@@ -55,12 +57,40 @@ def invalidate_company_caches(symbol: Optional[str] = None) -> None:
         _DCF_DEFAULT_CACHE.clear()
         _RISK_CACHE.clear()
         _REPORT_PREVIEW_CACHE.clear()
+        _OWNERSHIP_CACHE.clear()
+        _RECOMMENDATION_CACHE.clear()
         return
     sym_key = symbol.strip().upper()
     _ANALYSIS_CACHE.pop(sym_key, None)
     _DCF_DEFAULT_CACHE.pop(sym_key, None)
     _RISK_CACHE.pop(sym_key, None)
     _REPORT_PREVIEW_CACHE.pop(sym_key, None)
+    _OWNERSHIP_CACHE.pop(sym_key, None)
+    _RECOMMENDATION_CACHE.pop(sym_key, None)
+
+
+def _build_compact_verdict(company: Company, orm_periods: List[FinancialPeriod], symbol_clean: str) -> Optional[Dict[str, Any]]:
+    """Fast (<5ms) compact verdict + score summary for Overview banner."""
+    try:
+        cached_rec = _RECOMMENDATION_CACHE.get(symbol_clean)
+        if cached_rec:
+            rec = cached_rec[0]
+        else:
+            rec = calculate_recommendation(company, orm_periods, db=None, include_live_ownership=False)
+        consensus = rec.get("analyst_consensus") or {}
+        return {
+            "verdict": rec.get("verdict"),
+            "rating": rec.get("rating"),
+            "rating_color": rec.get("rating_color"),
+            "score": rec.get("score"),
+            "dcf_intrinsic_value": rec.get("dcf_intrinsic_value"),
+            "dcf_upside_pct": rec.get("dcf_upside_pct"),
+            "street_target_mean": consensus.get("target_mean"),
+            "analyst_count": consensus.get("analyst_count"),
+        }
+    except Exception as exc:
+        logger.debug(f"Compact verdict helper warning for {symbol_clean}: {exc}")
+        return None
 
 
 def _bg_refresh_quote(symbol_clean: str) -> None:
@@ -554,6 +584,7 @@ def get_or_fetch_company_analysis(
                     except Exception as err:
                         logger.debug(f"Failed to refresh cached trends: {err}")
 
+                compact_verdict = _build_compact_verdict(company, list(company.periods or []), symbol_clean)
                 payload_cached = sanitize_floats({
                     "company_id": company.id,
                     "symbol": company.symbol or company.ticker,
@@ -567,7 +598,10 @@ def get_or_fetch_company_analysis(
                     "periods": periods_list,
                     "trends": trends_data,
                     "scenarios": cached_scenarios,
-                    "auto_insights": cached_insights
+                    "auto_insights": cached_insights,
+                    "verdict": compact_verdict.get("verdict") if compact_verdict else None,
+                    "score": compact_verdict.get("score") if compact_verdict else None,
+                    "overview_verdict": compact_verdict,
                 })
                 _ANALYSIS_CACHE[symbol_clean] = (payload_cached, time.monotonic())
                 return payload_cached
@@ -633,7 +667,7 @@ def get_or_fetch_company_analysis(
 
     # 5. Persist Financial Periods in one batch
     db.query(FinancialPeriod).filter(FinancialPeriod.company_id == company.id).delete()
-    db.add_all([
+    orm_periods = [
         FinancialPeriod(
             company_id=company.id,
             fiscal_year=p.fiscal_year,
@@ -642,7 +676,8 @@ def get_or_fetch_company_analysis(
             metrics_json=p.model_dump()
         )
         for p in parsed.periods
-    ])
+    ]
+    db.add_all(orm_periods)
     db.commit()
 
     # 6. Index RAG chunks into pgvector asynchronously (never block initial API response)
@@ -656,6 +691,7 @@ def get_or_fetch_company_analysis(
         except Exception:
             pass
 
+    compact_verdict = _build_compact_verdict(company, orm_periods, symbol_clean)
     payload_live = sanitize_floats({
         "company_id": company.id,
         "symbol": company.symbol,
@@ -669,7 +705,10 @@ def get_or_fetch_company_analysis(
         "periods": [p.model_dump() for p in parsed.periods if p.statement_type != "quarterly" or (p.revenue is not None or p.operating_income is not None or p.net_income is not None or p.operating_cash_flow is not None)],
         "trends": parsed.trends,
         "scenarios": parsed.scenarios,
-        "auto_insights": parsed.auto_insights
+        "auto_insights": parsed.auto_insights,
+        "verdict": compact_verdict.get("verdict") if compact_verdict else None,
+        "score": compact_verdict.get("score") if compact_verdict else None,
+        "overview_verdict": compact_verdict,
     })
     _ANALYSIS_CACHE[symbol_clean] = (payload_live, time.monotonic())
     return payload_live
@@ -948,6 +987,107 @@ def get_company_risk_intelligence(symbol: str, db: Session = Depends(get_db)):
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Risk intelligence calculation error: {str(e)}"
+        )
+
+
+@router.get("/{symbol}/ownership")
+def get_company_ownership_endpoint(
+    symbol: str,
+    refresh: bool = Query(False, description="Force refresh of live ownership filings"),
+    db: Session = Depends(get_db)
+):
+    """
+    Shareholding Pattern, Top Institutional & Mutual Fund Holders, Insider Activity,
+    and Wall Street Analyst Consensus cached for 12 hours in memory.
+    """
+    try:
+        return get_company_ownership(symbol, db=db, force_refresh=refresh)
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error fetching ownership for {symbol}: {e}", exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Ownership lookup error: {str(e)}"
+        )
+
+
+@router.get("/{symbol}/recommendation")
+def get_company_recommendation_endpoint(
+    symbol: str,
+    refresh: bool = Query(False, description="Force refresh of quantitative recommendation"),
+    db: Session = Depends(get_db)
+):
+    """
+    Transparent 5-Pillar Quantitative Buy / Hold / Sell Engine (0-100) driven by
+    live DB financials, DCF intrinsic value, sector peer medians, risk score,
+    and shareholding/insider activity.
+    """
+    clean_sym = symbol.strip().upper()
+    try:
+        company = None
+        periods: List[FinancialPeriod] = []
+        active_db: Optional[Session] = db
+        try:
+            company, periods = _resolve_company_and_periods(clean_sym, db)
+        except HTTPException:
+            raise
+        except Exception as db_exc:
+            logger.warning(f"DB unavailable for recommendation ({clean_sym}), falling back to live fetch: {db_exc}")
+            parsed = fetch_company_data(clean_sym)
+            company = Company(
+                symbol=clean_sym,
+                ticker=clean_sym,
+                company_name=parsed.company_name,
+                exchange=parsed.raw_metadata.get("exchange"),
+                currency=parsed.raw_metadata.get("currency", "INR" if clean_sym.endswith((".NS", ".BO")) else "USD"),
+                sector=parsed.raw_metadata.get("sector"),
+                industry=parsed.raw_metadata.get("industry"),
+                metadata_json={"quote": parsed.raw_metadata, "trends": parsed.trends, "scenarios": parsed.scenarios, "auto_insights": parsed.auto_insights},
+            )
+            periods = [
+                FinancialPeriod(
+                    fiscal_year=p.fiscal_year,
+                    fiscal_period=p.fiscal_period,
+                    statement_type=p.statement_type,
+                    metrics_json=p.model_dump(),
+                )
+                for p in parsed.periods
+            ]
+            active_db = None
+
+        res = calculate_recommendation(
+            company=company,
+            periods=periods,
+            db=active_db,
+            include_live_ownership=True,
+            force_refresh=refresh,
+        )
+        # Keep Overview compact verdict synchronized when /recommendation runs
+        sym_key = (company.symbol or symbol).strip().upper()
+        if sym_key in _ANALYSIS_CACHE:
+            cached_an, ts_an = _ANALYSIS_CACHE[sym_key]
+            cached_an["verdict"] = res.get("verdict")
+            cached_an["score"] = res.get("score")
+            cached_an["overview_verdict"] = {
+                "verdict": res.get("verdict"),
+                "rating": res.get("rating"),
+                "rating_color": res.get("rating_color"),
+                "score": res.get("score"),
+                "dcf_intrinsic_value": res.get("dcf_intrinsic_value"),
+                "dcf_upside_pct": res.get("dcf_upside_pct"),
+                "street_target_mean": (res.get("analyst_consensus") or {}).get("target_mean"),
+                "analyst_count": (res.get("analyst_consensus") or {}).get("analyst_count"),
+            }
+            _ANALYSIS_CACHE[sym_key] = (cached_an, ts_an)
+        return res
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error computing quantitative recommendation for {symbol}: {e}", exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Quantitative recommendation error: {str(e)}"
         )
 
 
