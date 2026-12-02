@@ -2143,6 +2143,26 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
                         );
                       })}
                     </tr>
+                    {stmtPeriods.some((p: any) => {
+                      const pbt = p.profit_before_tax ?? (p.operating_income != null ? p.operating_income + (p.other_income || 0) - (p.interest_expense || 0) : null);
+                      const tax = p.tax_expense != null ? Math.abs(p.tax_expense) : null;
+                      return pbt != null && tax != null && p.net_income != null && Math.abs((pbt - tax) - p.net_income) > 0.01;
+                    }) && (
+                      <tr className="hover:bg-white/[0.03] transition-colors">
+                        <td className="py-2.5 px-4 text-slate-300 font-sans sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06] pl-8">Minority Interest</td>
+                        {stmtPeriods.map((p: any, idx: number) => {
+                          const pbt = p.profit_before_tax ?? (p.operating_income != null ? p.operating_income + (p.other_income || 0) - (p.interest_expense || 0) : null);
+                          const tax = p.tax_expense != null ? Math.abs(p.tax_expense) : null;
+                          const adj = pbt != null && tax != null && p.net_income != null ? p.net_income - (pbt - tax) : null;
+                          const displayAdj = adj != null ? (Math.abs(adj) > 0.01 ? adj : 0) : null;
+                          return (
+                            <td key={idx} className={`py-2.5 px-4 text-right ${displayAdj != null && displayAdj < 0 ? 'text-rose-300/85' : 'text-slate-200'}`}>
+                              {renderSection4Cell(displayAdj, p.revenue, false)}
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    )}
                     <tr className="bg-emerald-500/[0.05] border-b border-white/[0.08] hover:bg-emerald-500/[0.08] transition-colors">
                       <td className="py-2.5 px-4 text-emerald-400 font-sans font-bold sticky left-0 bg-[#121c1a] z-10 border-r border-white/[0.06]">= Net Income</td>
                       {stmtPeriods.map((p: any, idx: number) => (

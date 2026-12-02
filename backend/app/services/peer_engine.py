@@ -77,7 +77,13 @@ def _fetch_yfinance_peer_info(symbol: str) -> Dict[str, Any]:
             if calc_ev_eb is not None:
                 ev_to_ebitda = calc_ev_eb
 
+        if ebitda_m is None and yf_ebitda and info.get("totalRevenue") and float(info["totalRevenue"]) > 0:
+            ebitda_m = float(yf_ebitda) / float(info["totalRevenue"])
+
+        yf_name = info.get("longName") or info.get("shortName")
+
         return {
+            "name": yf_name,
             "price": round(float(price), 2) if price is not None else None,
             "market_cap": round(float(market_cap), 2) if market_cap is not None else None,
             "pe_ratio": round(float(pe_ratio), 2) if pe_ratio is not None else None,
@@ -107,10 +113,18 @@ def _extract_metrics_for_company(company: Company, periods: List[FinancialPeriod
     cached = meta.get("peer_metrics")
 
     now_ts = datetime.now(timezone.utc).timestamp()
-    if cached and (now_ts - cached.get("_cached_at", 0)) < 3600 and cached.get("ev_to_ebitda") is not None and "revenue" in cached:
+    resolved_cached_name = resolve_company_display_name(symbol, company.company_name)
+    has_complete_pm = bool(
+        cached
+        and (now_ts - cached.get("_cached_at", 0)) < 3600
+        and all(cached.get(k) is not None for k in ("price", "market_cap", "pe_ratio", "ev_to_ebitda", "ebitda_margin_pct", "price_to_book", "roe_pct", "revenue", "ebitda"))
+        and not is_generic_label(resolved_cached_name)
+        and resolved_cached_name.upper() != symbol
+    )
+    if has_complete_pm:
         return {
             "symbol": symbol,
-            "name": resolve_company_display_name(symbol, company.company_name),
+            "name": resolved_cached_name,
             "price": cached.get("price"),
             "market_cap": cached.get("market_cap"),
             "pe_ratio": cached.get("pe_ratio"),
@@ -589,7 +603,7 @@ def get_sector_peers(symbol: str, db: Session) -> Dict[str, Any]:
     for comp in all_companies:
         m = _extract_metrics_for_company(comp, periods_by_comp.get(comp.id, []))
         initial_metrics.append(m)
-        if any(m.get(k) is None for k in ["price", "market_cap", "pe_ratio", "opm_pct", "roe_pct"]):
+        if any(m.get(k) is None for k in ["price", "market_cap", "pe_ratio", "ev_to_ebitda", "ebitda_margin_pct", "price_to_book", "roe_pct", "revenue", "ebitda"]):
             need_yf_symbols.append(m["symbol"])
 
     # Concurrent yfinance fetch only for missing core metrics (4s budget)
@@ -611,9 +625,15 @@ def get_sector_peers(symbol: str, db: Session) -> Dict[str, Any]:
             sym = m["symbol"]
             if sym in yf_map:
                 yf_data = yf_map[sym]
+                if (not m.get("name") or m["name"].upper() == sym or m["name"].upper() == sym.split(".")[0]) and yf_data.get("name"):
+                    m["name"] = resolve_company_display_name(sym, yf_data["name"])
                 for key in ["price", "market_cap", "pe_ratio", "opm_pct", "net_margin_pct", "roe_pct", "revenue_growth_pct", "ev_to_ebitda", "ebitda_margin_pct", "price_to_book", "total_debt", "net_debt", "revenue", "ebitda", "beta"]:
                     if m.get(key) is None and yf_data.get(key) is not None:
                         m[key] = yf_data[key]
+                if m.get("ebitda_margin_pct") is None and m.get("ebitda") is not None and m.get("revenue") and float(m["revenue"]) > 0:
+                    m["ebitda_margin_pct"] = round((float(m["ebitda"]) / float(m["revenue"])) * 100.0, 2)
+                if m.get("ev_to_ebitda") is None and m.get("market_cap") and m.get("ebitda") and float(m["ebitda"]) > 0:
+                    m["ev_to_ebitda"] = calculate_ev_to_ebitda(m["market_cap"], m.get("net_debt"), m["ebitda"])
 
     # Save to company metadata_json for fast reuse
     try:
@@ -622,6 +642,8 @@ def get_sector_peers(symbol: str, db: Session) -> Dict[str, Any]:
             sym = (comp.symbol or comp.ticker or "").strip().upper()
             if sym in metrics_by_sym:
                 m_data = metrics_by_sym[sym]
+                if m_data.get("name") and (is_generic_label(comp.company_name) or (comp.company_name or "").strip().upper() == sym):
+                    comp.company_name = m_data["name"]
                 meta_dict = dict(comp.metadata_json or {})
                 meta_dict["peer_metrics"] = {**m_data, "_cached_at": now_ts}
                 comp.metadata_json = meta_dict

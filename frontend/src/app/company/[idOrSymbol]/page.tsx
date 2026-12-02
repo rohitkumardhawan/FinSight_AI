@@ -98,12 +98,12 @@ function CompanyDetailContent() {
               initialB={searchParams?.get('b') || (symbol === 'ASIANPAINT.NS' ? 'BERGEPAINT.NS' : (symbol === 'TCS.NS' ? 'INFY.NS' : (symbol === 'INFY.NS' ? 'TCS.NS' : 'BERGEPAINT.NS')))}
               onSelectTicker={handleSelectTicker}
             />
-          ) : activeSection === 'financial-statements' || activeSection === 'financials' ? (
+          ) : activeSection === 'financial-statements' || activeSection === 'financials' || activeSection === 'statements' ? (
             <FinancialStatementsView
               ticker={symbol}
               onSelectTicker={handleSelectTicker}
             />
-          ) : activeSection === 'financial-ratios' ? (
+          ) : activeSection === 'financial-ratios' || activeSection === 'ratios' ? (
             <FinancialRatiosView
               ticker={symbol}
               onSelectTicker={handleSelectTicker}

@@ -132,24 +132,21 @@ def test_gate4_peers_ranking():
 
 
 def test_gate5_xlsx_export_integrity():
-    """Gate 5: Excel export returns HTTP 200, 4 sheets, and live Excel formulas."""
-    r = client.get("/api/companies/M%26M.NS/export/xlsx")
+    """Gate 5: Excel export returns HTTP 200, 8 institutional tabs, and live Excel formulas."""
+    r = client.get("/api/companies/M%26M.NS/export/excel")
     assert r.status_code == 200
     assert r.headers["content-type"].startswith("application/vnd.openxmlformats-officedocument")
 
     wb = openpyxl.load_workbook(io.BytesIO(r.content))
     expected = [
         "Executive Summary",
-        "Data Sheet",
-        "HistoricalFS",
+        "3-Statement Financials",
         "Common Size",
         "Ratio Analysis",
-        "Assumptions",
-        "Forecast",
-        "WACC",
-        "Intrinsic Growth",
-        "DCF",
-        "Comps_Val"
+        "Assumptions & Forecast",
+        "WACC & DCF",
+        "Comps & Football Field",
+        "Ownership & Verdict",
     ]
     for s in expected:
         assert s in wb.sheetnames, f"Missing sheet: {s}"

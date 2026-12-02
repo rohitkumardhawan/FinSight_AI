@@ -83,6 +83,7 @@ CANONICAL_COMPANIES: Dict[str, Tuple[str, str, str]] = {
     "INDIGOPNTS": ("Basic Materials", "Specialty Chemicals", "Indigo Paints Limited"),
     "AKZOINDIA": ("Basic Materials", "Specialty Chemicals", "Akzo Nobel India Limited"),
     "PIDILITIND": ("Basic Materials", "Specialty Chemicals", "Pidilite Industries Limited"),
+    "GRASIM": ("Basic Materials", "Specialty Chemicals", "Grasim Industries Limited"),
     "SRF": ("Basic Materials", "Specialty Chemicals", "SRF Limited"),
     "DEEPAKNTR": ("Basic Materials", "Specialty Chemicals", "Deepak Nitrite Limited"),
     # Industrial Minerals, Mining & Metals

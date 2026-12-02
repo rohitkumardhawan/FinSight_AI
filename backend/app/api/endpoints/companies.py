@@ -861,7 +861,7 @@ async def ask_company_rag_question(
     return await ask_company_question(db, target_id, req.question, history=req.history)
 
 
-def _resolve_company_and_periods(symbol: str, db: Session) -> tuple[Company, List[FinancialPeriod]]:
+def _resolve_company_and_periods(symbol: str, db: Session, auto_backfill: bool = False) -> tuple[Company, List[FinancialPeriod]]:
     """Helper to locate or auto-fetch company and its financial periods."""
     symbol_clean = symbol.strip().upper()
     company = None
@@ -970,7 +970,146 @@ def _resolve_company_and_periods(symbol: str, db: Session) -> tuple[Company, Lis
         except Exception as e:
             logger.warning(f"Auto-fetch for periods encountered: {e}")
 
-    return company, periods
+    # Unified normalization: backfill missing 10-12Y Screener years (incl. FY2022),
+    # reconcile EBIT/Other Income/Total Liabilities/FCF, deduplicate and sort chronologically.
+    meta = dict(company.metadata_json or {})
+    quote_meta = meta.get("quote", {})
+
+    def _is_pop_annual_orm(p_obj: FinancialPeriod) -> bool:
+        mj = p_obj.metrics_json or {}
+        return p_obj.statement_type != "quarterly" and not str(p_obj.fiscal_period or "").upper().startswith("Q") and any(
+            mj.get(k) is not None for k in ("revenue", "net_income", "operating_income", "total_assets", "operating_cash_flow")
+        )
+
+    is_inr_stock = (company.currency or "").upper() == "INR" or symbol_clean.endswith((".NS", ".BO"))
+    annual_orm = [p for p in periods if _is_pop_annual_orm(p)]
+    if auto_backfill and is_inr_stock and len(annual_orm) < 10 and not meta.get("historical_10y_v2_synced"):
+        try:
+            from app.services.historical_backfill import fetch_screener_10y_periods
+            existing_years = {p.fiscal_year for p in annual_orm if p.fiscal_year}
+            screener_periods = fetch_screener_10y_periods(symbol_clean)
+            to_add = [sp for sp in screener_periods if sp.fiscal_year and sp.fiscal_year not in existing_years]
+            if to_add:
+                add_years = {sp.fiscal_year for sp in to_add}
+                db.query(FinancialPeriod).filter(
+                    FinancialPeriod.company_id == company.id,
+                    FinancialPeriod.fiscal_year.in_(add_years),
+                    FinancialPeriod.statement_type != "quarterly",
+                ).delete(synchronize_session=False)
+                for sp in to_add:
+                    db.add(FinancialPeriod(
+                        company_id=company.id,
+                        fiscal_year=sp.fiscal_year,
+                        fiscal_period=sp.fiscal_period,
+                        statement_type=sp.statement_type,
+                        metrics_json=sp.model_dump(),
+                    ))
+                meta["historical_10y_synced"] = True
+                meta["historical_10y_v2_synced"] = True
+                company.metadata_json = meta
+                db.commit()
+                periods = (
+                    db.query(FinancialPeriod)
+                    .filter(FinancialPeriod.company_id == company.id)
+                    .order_by(FinancialPeriod.fiscal_year.asc())
+                    .all()
+                )
+        except Exception as bf_err:
+            db.rollback()
+            logger.debug(f"Backfill skip in _resolve_company_and_periods ({symbol_clean}): {bf_err}")
+
+    # Deduplicate and repair every period consistently with /analysis
+    import re as _re
+
+    def _norm_rank(p_obj: FinancialPeriod) -> int:
+        mj = p_obj.metrics_json or {}
+        return sum(
+            1 for k in ("revenue", "operating_income", "net_income", "total_assets", "total_liabilities", "total_equity", "operating_cash_flow")
+            if mj.get(k) is not None
+        )
+
+    def _q_key(p_obj: FinancialPeriod) -> tuple[int, int]:
+        fp_s = str(p_obj.fiscal_period or "")
+        m_q = _re.search(r"Q(\d)\s*(\d{4})?", fp_s, _re.IGNORECASE)
+        q_n = int(m_q.group(1)) if m_q else 0
+        yr_v = int(m_q.group(2)) if (m_q and m_q.group(2)) else int(p_obj.fiscal_year or 0)
+        return (yr_v, q_n)
+
+    def _repair_period_copy(src: FinancialPeriod) -> FinancialPeriod:
+        p_dict = dict(src.metrics_json or {})
+        pbt = p_dict.get("profit_before_tax")
+        ebit = p_dict.get("operating_income") if p_dict.get("operating_income") is not None else p_dict.get("ebit")
+        interest = abs(float(p_dict.get("interest_expense") or 0.0))
+        da = abs(float(p_dict.get("depreciation_amortization") or 0.0))
+        other_inc = p_dict.get("other_income")
+
+        if pbt is not None and ebit is not None and da > 0:
+            cur_oth = float(other_inc) if other_inc is not None else 0.0
+            diff_raw = (float(ebit) + cur_oth - interest) - float(pbt)
+            if abs(diff_raw - da) < 5.0 and abs(diff_raw) > 5.0:
+                ebit = round(float(ebit) - da, 2)
+                p_dict["operating_income"] = ebit
+                p_dict["ebit"] = ebit
+                if p_dict.get("ebitda") is None:
+                    p_dict["ebitda"] = round(ebit + da, 2)
+
+        if pbt is not None and ebit is not None:
+            p_dict["other_income"] = round(float(pbt) - (float(ebit) - interest), 2)
+
+        if p_dict.get("ebitda") is None and ebit is not None:
+            p_dict["ebitda"] = round(float(ebit) + da, 2)
+
+        cfo = p_dict.get("operating_cash_flow")
+        capex = p_dict.get("capital_expenditure")
+        if p_dict.get("free_cash_flow") is None and cfo is not None and capex is not None:
+            p_dict["free_cash_flow"] = round(float(cfo) - abs(float(capex)), 2)
+
+        tot_assets = p_dict.get("total_assets")
+        tot_equity = p_dict.get("total_equity")
+        tot_liab_cur = p_dict.get("total_liabilities")
+        min_int = p_dict.get("minority_interest")
+        if tot_assets is not None and tot_equity is not None:
+            if tot_liab_cur is None or abs(float(tot_liab_cur) - float(tot_assets)) < max(1e5, 0.01 * abs(float(tot_assets))):
+                p_dict["total_liabilities"] = round(max(0.0, float(tot_assets) - float(tot_equity) - float(min_int or 0.0)), 2)
+
+        return FinancialPeriod(
+            id=src.id,
+            company_id=src.company_id,
+            dataset_id=src.dataset_id,
+            fiscal_year=src.fiscal_year,
+            fiscal_period=src.fiscal_period,
+            statement_type=src.statement_type,
+            metrics_json=p_dict,
+        )
+
+    ann_map: Dict[int, FinancialPeriod] = {}
+    q_map: Dict[tuple[int, int], FinancialPeriod] = {}
+    other_list: List[FinancialPeriod] = []
+
+    for p_item in periods:
+        repaired = _repair_period_copy(p_item)
+        mj = repaired.metrics_json or {}
+        is_q = repaired.statement_type == "quarterly" or str(repaired.fiscal_period or "").upper().startswith("Q")
+        if is_q:
+            if not any(mj.get(k) is not None for k in ("revenue", "operating_income", "net_income", "operating_cash_flow")):
+                continue
+            qk = _q_key(repaired)
+            if qk not in q_map or _norm_rank(repaired) > _norm_rank(q_map[qk]):
+                q_map[qk] = repaired
+        elif repaired.fiscal_year:
+            fy = int(repaired.fiscal_year)
+            if fy not in ann_map or _norm_rank(repaired) > _norm_rank(ann_map[fy]):
+                ann_map[fy] = repaired
+        else:
+            other_list.append(repaired)
+
+    normalized_periods = (
+        [ann_map[y] for y in sorted(ann_map.keys())]
+        + [q_map[k] for k in sorted(q_map.keys())]
+        + other_list
+    )
+
+    return company, normalized_periods
 
 
 def _is_default_dcf_request(req: Optional[DCFRequest]) -> bool:
@@ -1268,7 +1407,7 @@ def export_company_financial_model_xlsx(
     equity bridge, and 5x5 sensitivity matrix.
     Rate-limited to 10/min. Streams application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.
     """
-    company, periods = _resolve_company_and_periods(symbol, db)
+    company, periods = _resolve_company_and_periods(symbol, db, auto_backfill=True)
     excel_buf = generate_financial_model_xlsx(
         company=company,
         periods=periods,

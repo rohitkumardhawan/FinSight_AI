@@ -328,21 +328,21 @@ export const DcfValuationView: React.FC<DcfValuationViewProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-2.5 self-start sm:self-auto">
+        <div className="flex items-center gap-2.5 self-start sm:self-auto flex-shrink-0">
           <button
             onClick={handleDownloadExcel}
             disabled={downloadingExcel || calculating}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 hover:text-emerald-300 border border-emerald-500/30 text-xs font-semibold shadow-sm transition-all disabled:opacity-50"
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 hover:text-emerald-300 border border-emerald-500/30 text-xs font-semibold shadow-sm transition-all disabled:opacity-50 whitespace-nowrap"
             title="Download multi-tab institutional Excel model (.xlsx) with current DCF slider assumptions"
           >
             {downloadingExcel ? (
               <>
-                <RefreshCw className="h-3.5 w-3.5 animate-spin text-emerald-400" />
+                <RefreshCw className="h-3.5 w-3.5 animate-spin text-emerald-400 shrink-0" />
                 <span>Exporting Excel...</span>
               </>
             ) : (
               <>
-                <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-400" />
+                <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
                 <span>Export Excel Model (.xlsx)</span>
               </>
             )}
@@ -350,20 +350,20 @@ export const DcfValuationView: React.FC<DcfValuationViewProps> = ({
           <button
             onClick={handleReset}
             disabled={calculating}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-navy-800 hover:bg-navy-750 text-slate-300 hover:text-white border border-navy-700 text-xs font-medium transition-colors"
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-navy-800 hover:bg-navy-750 text-slate-300 hover:text-white border border-navy-700 text-xs font-medium transition-colors whitespace-nowrap"
           >
-            <RotateCcw className="h-3.5 w-3.5" />
+            <RotateCcw className="h-3.5 w-3.5 shrink-0" />
             <span>Reset Defaults</span>
           </button>
           <button
             onClick={handleRecalculate}
             disabled={calculating || isSpreadInvalid}
-            className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-gradient-to-r from-gold-500 to-gold-accent text-navy-950 font-semibold text-xs shadow-sm hover:brightness-110 transition-all disabled:opacity-50"
+            className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-gradient-to-r from-gold-500 to-gold-accent text-navy-950 font-semibold text-xs shadow-sm hover:brightness-110 transition-all disabled:opacity-50 whitespace-nowrap"
           >
             {calculating ? (
-              <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+              <RefreshCw className="h-3.5 w-3.5 animate-spin shrink-0" />
             ) : (
-              <TrendingUp className="h-3.5 w-3.5" />
+              <TrendingUp className="h-3.5 w-3.5 shrink-0" />
             )}
             <span>{calculating ? 'Calculating...' : 'Recalculate DCF'}</span>
           </button>

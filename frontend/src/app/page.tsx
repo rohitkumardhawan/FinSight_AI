@@ -227,13 +227,13 @@ function MainDashboardContent() {
               initialB="BERGEPAINT.NS"
               onSelectTicker={handleSelectTicker}
             />
-          ) : activeSection === 'financial-statements' || activeSection === 'financials' ? (
+          ) : activeSection === 'financial-statements' || activeSection === 'financials' || activeSection === 'statements' ? (
             /* Financial Statements Module with CSV Import */
             <FinancialStatementsView
               ticker={currentTicker}
               onSelectTicker={handleSelectTicker}
             />
-          ) : activeSection === 'financial-ratios' ? (
+          ) : activeSection === 'financial-ratios' || activeSection === 'ratios' ? (
             /* Financial Ratio Engine */
             <FinancialRatiosView
               ticker={currentTicker}

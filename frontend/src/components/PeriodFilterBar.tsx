@@ -288,7 +288,7 @@ export const PeriodFilterBar: React.FC<PeriodFilterBarProps> = ({
               <Calendar className="h-3.5 w-3.5 text-cyan-400" />
               <span className="font-semibold text-slate-300">Custom 2017–2026 Year Selector:</span>
               <span className="text-slate-500">
-                Click any year to toggle • ({safeSelected.length} of 10 selected)
+                Click any year to toggle • ({safeSelected.length} selected)
               </span>
             </span>
             <span className="text-[10px] text-slate-500 hidden sm:inline">
