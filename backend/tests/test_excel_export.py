@@ -438,12 +438,24 @@ def _seed_full_12y_models(db):
 
 
 def _audit_workbook(content_bytes: bytes):
-    """Audits every formula, text label, and error code across all sheets."""
+    """Audits every formula, cached <v> value (data_only=True), text label, and Row 4 layout across all sheets."""
     wb = openpyxl.load_workbook(io.BytesIO(content_bytes), data_only=False)
+    wb_cached = openpyxl.load_workbook(io.BytesIO(content_bytes), data_only=True)
 
-    # Check exact 8 tabs exist
+    # Assert auto recalc flags enabled for desktop Excel edits
+    assert wb.calculation.calcMode == "auto"
+    assert wb.calculation.fullCalcOnLoad is True
+
+    # Check exact 11 tabs exist
     for s in EXPECTED_TABS:
         assert s in wb.sheetnames, f"Missing institutional sheet: {s}"
+
+    # Verify first data header row on HistoricalFS, Common Size, Ratio Analysis, and Forecast is Row 4 (not Row 14)
+    for top_sh in ("HistoricalFS", "Common Size", "Ratio Analysis", "Forecast"):
+        ws_top = wb[top_sh]
+        assert ws_top["A4"].value is not None, f"{top_sh}!A4 header missing"
+        assert ws_top["A3"].value is None and ws_top["C3"].value is None, f"{top_sh} Row 3 must remain empty spacer"
+        assert ws_top.freeze_panes == "C5", f"{top_sh} freeze_panes should be C5, got {ws_top.freeze_panes}"
 
     # Assert NO plain-text label/note starts with '=' and no cell contains error strings
     for sh_name in wb.sheetnames:
@@ -457,11 +469,14 @@ def _audit_workbook(content_bytes: bytes):
                     for bad in BAD_TOKENS:
                         assert bad not in v, f"Error token {bad} found in {sh_name}!{cell.coordinate}: {v!r}"
 
-    # Evaluate every formula recursively via pure-Python evaluator
+    # Evaluate every formula recursively via pure-Python evaluator AND verify 100% cached <v> values in data_only=True
     ev = ExcelFormulaEvaluator(wb)
     eval_count = 0
+    cached_by_sheet = {s: 0 for s in EXPECTED_TABS}
+    expected_non_empty_by_sheet = {s: 0 for s in EXPECTED_TABS}
     for sh_name in wb.sheetnames:
         ws = wb[sh_name]
+        ws_c = wb_cached[sh_name]
         for row in ws.iter_rows():
             for cell in row:
                 if isinstance(cell.value, str) and cell.value.startswith("="):
@@ -470,7 +485,19 @@ def _audit_workbook(content_bytes: bytes):
                     if isinstance(res, str):
                         for bad in BAD_TOKENS:
                             assert bad not in res, f"Formula evaluation error {bad} at {sh_name}!{cell.coordinate}: {cell.value} -> {res!r}"
+                    c_val = ws_c[cell.coordinate].value
+                    if res is not None and res != "":
+                        expected_non_empty_by_sheet[sh_name] += 1
+                        assert c_val is not None, f"Missing cached <v> in data_only=True at {sh_name}!{cell.coordinate} (formula {cell.value})"
+                        cached_by_sheet[sh_name] += 1
+                        if isinstance(res, (int, float)) and isinstance(c_val, (int, float)):
+                            assert abs(float(res) - float(c_val)) < 1e-6
+                        else:
+                            assert c_val == res
     assert eval_count > 400
+    for f_sh in ("Executive Summary", "HistoricalFS", "Common Size", "Ratio Analysis", "Forecast", "WACC", "Intrinsic Growth", "DCF", "Comps_Val"):
+        assert cached_by_sheet[f_sh] > 0, f"Sheet {f_sh} has 0 cached <v> values!"
+        assert cached_by_sheet[f_sh] == expected_non_empty_by_sheet[f_sh]
 
     # Optional LibreOffice soffice headless recalculation if installed on host
     soffice_bin = shutil.which("soffice")
@@ -589,7 +616,7 @@ def test_excel_export_asianpaint_and_infy_full_reconciliation():
             ws_data = wb_ap["Data Sheet"]
             ws_fs = wb_ap["HistoricalFS"]
             years_headers = [
-                ev_ap.eval_cell("HistoricalFS", f"{get_column_letter(c)}14")
+                ev_ap.eval_cell("HistoricalFS", f"{get_column_letter(c)}4")
                 for c in range(3, 15)
                 if ws_data.cell(row=14, column=c).value and str(ws_data.cell(row=14, column=c).value).startswith("FY")
             ]
@@ -601,28 +628,28 @@ def test_excel_export_asianpaint_and_infy_full_reconciliation():
             fy26_col = get_column_letter(3 + years_headers.index("FY2026"))
 
             # FY2022 non-empty & Diluted Shares / EPS / Share Capital / Reserves populated in Data Sheet
-            assert ev_ap.eval_cell("HistoricalFS", f"{fy22_col}16") > 0
+            assert ev_ap.eval_cell("HistoricalFS", f"{fy22_col}6") > 0
             assert ws_data[f"{fy26_col}29"].value > 0  # Diluted Shares
             assert ws_data[f"{fy26_col}30"].value > 0  # Diluted EPS
             assert ws_data[f"{fy26_col}33"].value > 0  # Share Capital
             assert ws_data[f"{fy26_col}34"].value > 0  # Reserves & Surplus (= Equity - Share Capital)
 
             # FY2026 EBIT == 5607.19 Cr and Net Income == 4325.35 Cr (exact reconciliation, no double-subtracted D&A)
-            assert abs(ev_ap.eval_cell("HistoricalFS", f"{fy26_col}25") - 5607.19) < 0.05
-            assert abs(ev_ap.eval_cell("HistoricalFS", f"{fy26_col}32") - 4325.35) < 0.05
+            assert abs(ev_ap.eval_cell("HistoricalFS", f"{fy26_col}15") - 5607.19) < 0.05
+            assert abs(ev_ap.eval_cell("HistoricalFS", f"{fy26_col}22") - 4325.35) < 0.05
 
             # Missing COGS in FY2020 stays None on Data Sheet and blank "" on HistoricalFS (so Gross Margin stays "")
             assert ws_data[f"{fy20_col}17"].value is None
-            assert ev_ap.eval_cell("HistoricalFS", f"{fy20_col}18") == ""
-            assert ev_ap.eval_cell("HistoricalFS", f"{fy20_col}20") == ""
+            assert ev_ap.eval_cell("HistoricalFS", f"{fy20_col}8") == ""
+            assert ev_ap.eval_cell("HistoricalFS", f"{fy20_col}10") == ""
 
-            # ALL years: Total Liabilities != Total Assets & Balance Check == OK
+            # ALL years: Total Liabilities != Total Assets & Balance Check == OK (Row 47)
             for c_i in range(3, 3 + len(years_headers)):
                 cl = get_column_letter(c_i)
-                tot_liab = ev_ap.eval_cell("HistoricalFS", f"{cl}44")
-                tot_assets = ev_ap.eval_cell("HistoricalFS", f"{cl}54")
+                tot_liab = ev_ap.eval_cell("HistoricalFS", f"{cl}34")
+                tot_assets = ev_ap.eval_cell("HistoricalFS", f"{cl}44")
                 assert tot_liab != tot_assets, f"Total Liabilities copied Total Assets at {cl}"
-                assert ev_ap.eval_cell("HistoricalFS", f"{cl}57") == "OK"
+                assert ev_ap.eval_cell("HistoricalFS", f"{cl}47") == "OK"
 
             # Current Ratio FY26 = CA / CL ~ 2.21x (within [1.5, 3.0])
             ws_rat = wb_ap["Ratio Analysis"]
@@ -674,10 +701,11 @@ def test_excel_export_asianpaint_and_infy_full_reconciliation():
             assert isinstance(ev_ap.eval_cell("Comps_Val", f"L{r_75}"), float)
             assert isinstance(ev_ap.eval_cell("Comps_Val", f"L{r_25}"), float)
 
-            # Quant Verdict & Shareholding Summary on Executive Summary
+            # Quant Verdict, Row 35 Promoter % summary & Shareholding Summary on Executive Summary
             ws_exec = wb_ap["Executive Summary"]
             assert ws_exec["A29"].value == "4. QUANTITATIVE VERDICT & MODEL RATING"
             assert isinstance(ws_exec["B30"].value, (int, float))
+            assert "Promoters " in str(ws_exec["C35"].value) and "N/A%" not in str(ws_exec["C35"].value)
             assert ws_exec["A37"].value == "5. SHAREHOLDING PATTERN SUMMARY"
             assert isinstance(ws_exec["B38"].value, (int, float))
 

@@ -36,6 +36,11 @@ from sqlalchemy.orm import Session
 
 from app.models.company import Company
 from app.models.dataset import FinancialPeriod
+from app.services.excel_formula_cache import (
+    inject_cached_values_into_xlsx,
+    populate_cached_map,
+    set_formula,
+)
 from app.services.ownership_engine import get_company_ownership
 from app.services.peer_engine import get_sector_peers
 from app.services.recommendation_engine import calculate_recommendation
@@ -144,7 +149,31 @@ def style_row_header(cell, text: str, is_bold: bool = False, is_indent: bool = F
     cell.alignment = Alignment(horizontal="left", vertical="center", indent=1 if is_indent else 0)
 
 
-def format_cell(cell, value: Any, num_fmt: str, font: Font, fill=None, border=DATA_BORDER, align="right"):
+def format_cell(
+    cell,
+    value: Any,
+    num_fmt: str,
+    font: Font,
+    fill=None,
+    border=DATA_BORDER,
+    align="right",
+    cached_value: Any = None,
+    cached_map: Optional[Dict[Tuple[str, str], Any]] = None,
+):
+    if isinstance(value, str) and value.startswith("=") and cached_map is not None:
+        set_formula(
+            cell.parent,
+            cell.coordinate,
+            value,
+            cached_value=cached_value,
+            num_format=num_fmt,
+            font=font,
+            fill=fill,
+            border=border,
+            alignment=Alignment(horizontal=align, vertical="center"),
+            cached_map=cached_map,
+        )
+        return cell
     cell.value = value
     cell.number_format = num_fmt
     cell.font = font
@@ -153,6 +182,7 @@ def format_cell(cell, value: Any, num_fmt: str, font: Font, fill=None, border=DA
     if border:
         cell.border = border
     cell.alignment = Alignment(horizontal=align, vertical="center")
+    return cell
 
 
 def _extract_periods(
@@ -603,7 +633,7 @@ def _build_historical_fs(wb, annual_list: List[Dict[str, Any]], currency: str) -
     """Tab 3: HistoricalFS — Dynamic 10Y Formula-Linked 3-Statement Model with Exact Tie-Outs."""
     ws = wb.create_sheet(title="HistoricalFS")
     ws.views.sheetView[0].showGridLines = True
-    ws.freeze_panes = "C15"
+    ws.freeze_panes = "C5"
 
     num_years = max(1, len(annual_list))
     is_inr = (currency or "INR").upper() == "INR"
@@ -623,11 +653,11 @@ def _build_historical_fs(wb, annual_list: List[Dict[str, Any]], currency: str) -
     ws["A2"].fill = ACCENT_FILL
     ws.row_dimensions[2].height = 18
 
-    ws.cell(row=14, column=1, value=f"Financial Line Item ({unit_lbl})").font = HEADER_FONT
-    ws.cell(row=14, column=1).fill = NAVY_FILL
+    ws.cell(row=4, column=1, value=f"Financial Line Item ({unit_lbl})").font = HEADER_FONT
+    ws.cell(row=4, column=1).fill = NAVY_FILL
     col_letters = [get_column_letter(3 + i) for i in range(num_years)]
     for i, cl in enumerate(col_letters):
-        c = ws.cell(row=14, column=3 + i, value=f"='Data Sheet'!{cl}14")
+        c = ws.cell(row=4, column=3 + i, value=f"='Data Sheet'!{cl}14")
         c.font = HEADER_FONT
         c.fill = NAVY_FILL
         c.alignment = Alignment(horizontal="center", vertical="center")
@@ -638,8 +668,8 @@ def _build_historical_fs(wb, annual_list: List[Dict[str, Any]], currency: str) -
         for ci in range(3, 3 + num_years):
             ws.cell(row=r_i, column=ci).fill = SUBHEADER_FILL
 
-    # 1. INCOME STATEMENT (Rows 15..35)
-    _hdr_band(15, f"1. INCOME STATEMENT (P&L, {unit_lbl})")
+    # 1. INCOME STATEMENT (Rows 5..25)
+    _hdr_band(5, f"1. INCOME STATEMENT (P&L, {unit_lbl})")
 
     def _link(r_i: int, lbl: str, ds_r: int, fmt: str = acct_fmt, bold: bool = False, indent: bool = False):
         style_row_header(ws.cell(row=r_i, column=1), lbl, is_bold=bold, is_indent=indent)
@@ -653,65 +683,65 @@ def _build_historical_fs(wb, annual_list: List[Dict[str, Any]], currency: str) -
             pl = col_letters[i - 1] if i > 0 else None
             format_cell(ws.cell(row=r_i, column=3 + i), fn(cl, pl), fmt, BLACK_FORMULA_BOLD if bold else BLACK_FORMULA_FONT, fill=fill, border=border)
 
-    _link(16, "Sales / Revenue", 16, bold=True)
-    _calc(17, "  YoY Sales Growth %", lambda c, p: "" if p is None else f'=IF(AND(ISNUMBER({p}16),{p}16>0,ISNUMBER({c}16)), ({c}16-{p}16)/{p}16, "")', NUM_FMT_PERCENTAGE, indent=True)
-    _link(18, "Cost of Goods Sold (COGS)", 17, indent=True)
-    _calc(19, "Gross Profit", lambda c, p: f'=IF(AND(ISNUMBER({c}16),ISNUMBER({c}18)), {c}16-{c}18, "")', bold=True)
-    _calc(20, "  Gross Profit Margin %", lambda c, p: f'=IF(AND(ISNUMBER({c}19),ISNUMBER({c}16),{c}16>0), {c}19/{c}16, "")', NUM_FMT_PERCENTAGE, indent=True)
-    _link(21, "Operating Expenses (SG&A excl. D&A)", 19, indent=True)
-    _calc(22, "EBITDA", lambda c, p: f'=IF(AND(ISNUMBER({c}19),ISNUMBER({c}21)), {c}19-{c}21, IF(AND(ISNUMBER({c}16),ISNUMBER({c}21)), {c}16-{c}21, IF(ISNUMBER(\'Data Sheet\'!{c}20), \'Data Sheet\'!{c}20, "")))', bold=True)
-    _calc(23, "  EBITDA Margin %", lambda c, p: f'=IF(AND(ISNUMBER({c}22),ISNUMBER({c}16),{c}16>0), {c}22/{c}16, "")', NUM_FMT_PERCENTAGE, indent=True)
-    _link(24, "Depreciation & Amortization (D&A)", 21, indent=True)
-    _calc(25, "Operating Profit (EBIT)", lambda c, p: f'=IF(AND(ISNUMBER({c}22),ISNUMBER({c}24)), {c}22-{c}24, IF(ISNUMBER({c}22), {c}22, ""))', bold=True)
-    _link(26, "Other Income", 23, indent=True)
-    _link(27, "Interest Expense / Finance Costs", 24, indent=True)
-    _calc(28, "Profit Before Tax (EBT)", lambda c, p: f'=IF(ISNUMBER({c}25), {c}25+IF(ISNUMBER({c}26),{c}26,0)-IF(ISNUMBER({c}27),{c}27,0), "")', bold=True)
-    _link(29, "Tax Expense", 26, indent=True)
-    _calc(30, "  Effective Tax Rate %", lambda c, p: f'=IF(AND(ISNUMBER({c}28),{c}28>0,ISNUMBER({c}29)), {c}29/{c}28, "")', NUM_FMT_PERCENTAGE, indent=True)
-    _link(31, "(-) Minority Interest", 27, indent=True)
-    _calc(32, "Net Profit (PAT)", lambda c, p: f'=IF(AND(ISNUMBER({c}28),ISNUMBER({c}29)), {c}28-{c}29-IF(ISNUMBER({c}31),{c}31,0), IF(ISNUMBER(\'Data Sheet\'!{c}28), \'Data Sheet\'!{c}28, ""))', bold=True, fill=ACCENT_FILL, border=TOTAL_BORDER)
-    _calc(33, "  Net Profit Margin %", lambda c, p: f'=IF(AND(ISNUMBER({c}32),ISNUMBER({c}16),{c}16>0), {c}32/{c}16, "")', NUM_FMT_PERCENTAGE, indent=True)
-    _link(34, "Diluted Shares (Cr)" if is_inr else "Diluted Shares", 29, fmt=NUM_FMT_ACCOUNTING, indent=True)
-    _calc(35, f"Diluted EPS ({'₹' if is_inr else '$'})", lambda c, p: f'=IF(ISNUMBER(\'Data Sheet\'!{c}30), \'Data Sheet\'!{c}30, IF(AND(ISNUMBER({c}32),ISNUMBER({c}34),{c}34>0), {c}32/{c}34, ""))', bold=True)
+    _link(6, "Sales / Revenue", 16, bold=True)
+    _calc(7, "  YoY Sales Growth %", lambda c, p: "" if p is None else f'=IF(AND(ISNUMBER({p}6),{p}6>0,ISNUMBER({c}6)), ({c}6-{p}6)/{p}6, "")', NUM_FMT_PERCENTAGE, indent=True)
+    _link(8, "Cost of Goods Sold (COGS)", 17, indent=True)
+    _calc(9, "Gross Profit", lambda c, p: f'=IF(AND(ISNUMBER({c}6),ISNUMBER({c}8)), {c}6-{c}8, "")', bold=True)
+    _calc(10, "  Gross Profit Margin %", lambda c, p: f'=IF(AND(ISNUMBER({c}9),ISNUMBER({c}6),{c}6>0), {c}9/{c}6, "")', NUM_FMT_PERCENTAGE, indent=True)
+    _link(11, "Operating Expenses (SG&A excl. D&A)", 19, indent=True)
+    _calc(12, "EBITDA", lambda c, p: f'=IF(AND(ISNUMBER({c}9),ISNUMBER({c}11)), {c}9-{c}11, IF(AND(ISNUMBER({c}6),ISNUMBER({c}11)), {c}6-{c}11, IF(ISNUMBER(\'Data Sheet\'!{c}20), \'Data Sheet\'!{c}20, "")))', bold=True)
+    _calc(13, "  EBITDA Margin %", lambda c, p: f'=IF(AND(ISNUMBER({c}12),ISNUMBER({c}6),{c}6>0), {c}12/{c}6, "")', NUM_FMT_PERCENTAGE, indent=True)
+    _link(14, "Depreciation & Amortization (D&A)", 21, indent=True)
+    _calc(15, "Operating Profit (EBIT)", lambda c, p: f'=IF(AND(ISNUMBER({c}12),ISNUMBER({c}14)), {c}12-{c}14, IF(ISNUMBER({c}12), {c}12, ""))', bold=True)
+    _link(16, "Other Income", 23, indent=True)
+    _link(17, "Interest Expense / Finance Costs", 24, indent=True)
+    _calc(18, "Profit Before Tax (EBT)", lambda c, p: f'=IF(ISNUMBER({c}15), {c}15+IF(ISNUMBER({c}16),{c}16,0)-IF(ISNUMBER({c}17),{c}17,0), "")', bold=True)
+    _link(19, "Tax Expense", 26, indent=True)
+    _calc(20, "  Effective Tax Rate %", lambda c, p: f'=IF(AND(ISNUMBER({c}18),{c}18>0,ISNUMBER({c}19)), {c}19/{c}18, "")', NUM_FMT_PERCENTAGE, indent=True)
+    _link(21, "(-) Minority Interest", 27, indent=True)
+    _calc(22, "Net Profit (PAT)", lambda c, p: f'=IF(AND(ISNUMBER({c}18),ISNUMBER({c}19)), {c}18-{c}19-IF(ISNUMBER({c}21),{c}21,0), IF(ISNUMBER(\'Data Sheet\'!{c}28), \'Data Sheet\'!{c}28, ""))', bold=True, fill=ACCENT_FILL, border=TOTAL_BORDER)
+    _calc(23, "  Net Profit Margin %", lambda c, p: f'=IF(AND(ISNUMBER({c}22),ISNUMBER({c}6),{c}6>0), {c}22/{c}6, "")', NUM_FMT_PERCENTAGE, indent=True)
+    _link(24, "Diluted Shares (Cr)" if is_inr else "Diluted Shares", 29, fmt=NUM_FMT_ACCOUNTING, indent=True)
+    _calc(25, f"Diluted EPS ({'₹' if is_inr else '$'})", lambda c, p: f'=IF(ISNUMBER(\'Data Sheet\'!{c}30), \'Data Sheet\'!{c}30, IF(AND(ISNUMBER({c}22),ISNUMBER({c}24),{c}24>0), {c}22/{c}24, ""))', bold=True)
 
-    # 2. BALANCE SHEET (Rows 37..57)
-    _hdr_band(37, f"2. BALANCE SHEET ({unit_lbl})")
-    _link(38, "Equity Share Capital", 33, indent=True)
-    _link(39, "Reserves & Surplus", 34, indent=True)
-    _calc(40, "Total Equity (Net Worth)", lambda c, p: f'=IF(ISNUMBER({c}38), {c}38+IF(ISNUMBER({c}39),{c}39,0), IF(ISNUMBER(\'Data Sheet\'!{c}35), \'Data Sheet\'!{c}35, ""))', bold=True)
-    _link(41, "Non-Controlling Interest (NCI)", 39, indent=True)
-    _link(42, "Borrowings / Total Debt", 36, indent=True)
-    _link(43, "Other Liabilities (Current & Non-Current excl. Debt)", 37, indent=True)
-    _calc(44, "Total Liabilities", lambda c, p: f'=IF(ISNUMBER({c}42), {c}42+IF(ISNUMBER({c}43),{c}43,0), IF(ISNUMBER({c}43), {c}43, ""))', bold=True)
-    _calc(45, "Total Liabilities & Equity", lambda c, p: f'=IF(AND(ISNUMBER({c}40),ISNUMBER({c}44)), {c}40+IF(ISNUMBER({c}41),{c}41,0)+{c}44, "")', bold=True, fill=ACCENT_FILL, border=TOTAL_BORDER)
+    # 2. BALANCE SHEET (Rows 27..47)
+    _hdr_band(27, f"2. BALANCE SHEET ({unit_lbl})")
+    _link(28, "Equity Share Capital", 33, indent=True)
+    _link(29, "Reserves & Surplus", 34, indent=True)
+    _calc(30, "Total Equity (Net Worth)", lambda c, p: f'=IF(ISNUMBER({c}28), {c}28+IF(ISNUMBER({c}29),{c}29,0), IF(ISNUMBER(\'Data Sheet\'!{c}35), \'Data Sheet\'!{c}35, ""))', bold=True)
+    _link(31, "Non-Controlling Interest (NCI)", 39, indent=True)
+    _link(32, "Borrowings / Total Debt", 36, indent=True)
+    _link(33, "Other Liabilities (Current & Non-Current excl. Debt)", 37, indent=True)
+    _calc(34, "Total Liabilities", lambda c, p: f'=IF(ISNUMBER({c}32), {c}32+IF(ISNUMBER({c}33),{c}33,0), IF(ISNUMBER({c}33), {c}33, ""))', bold=True)
+    _calc(35, "Total Liabilities & Equity", lambda c, p: f'=IF(AND(ISNUMBER({c}30),ISNUMBER({c}34)), {c}30+IF(ISNUMBER({c}31),{c}31,0)+{c}34, "")', bold=True, fill=ACCENT_FILL, border=TOTAL_BORDER)
 
-    _link(47, "Net Block (Fixed Assets)", 40, indent=True)
-    _link(48, "Capital Work-in-Progress (CWIP)", 41, indent=True)
-    _link(49, "Investments", 42, indent=True)
-    _link(50, "Trade Receivables (Debtors)", 43, indent=True)
-    _link(51, "Cash & Bank Balances", 44, indent=True)
-    _link(52, "Inventories", 45, indent=True)
-    _link(53, "Other Current & Non-Current Assets", 46, indent=True)
-    _calc(54, "Total Assets", lambda c, p: f'=IF(SUM({c}47:{c}53)>0, SUM({c}47:{c}53), IF(ISNUMBER(\'Data Sheet\'!{c}47), \'Data Sheet\'!{c}47, ""))', bold=True, fill=ACCENT_FILL, border=TOTAL_BORDER)
-    _link(55, "Memo: Current Assets", 48, indent=True)
-    _link(56, "Memo: Current Liabilities", 49, indent=True)
+    _link(37, "Net Block (Fixed Assets)", 40, indent=True)
+    _link(38, "Capital Work-in-Progress (CWIP)", 41, indent=True)
+    _link(39, "Investments", 42, indent=True)
+    _link(40, "Trade Receivables (Debtors)", 43, indent=True)
+    _link(41, "Cash & Bank Balances", 44, indent=True)
+    _link(42, "Inventories", 45, indent=True)
+    _link(43, "Other Current & Non-Current Assets", 46, indent=True)
+    _calc(44, "Total Assets", lambda c, p: f'=IF(SUM({c}37:{c}43)>0, SUM({c}37:{c}43), IF(ISNUMBER(\'Data Sheet\'!{c}47), \'Data Sheet\'!{c}47, ""))', bold=True, fill=ACCENT_FILL, border=TOTAL_BORDER)
+    _link(45, "Memo: Current Assets", 48, indent=True)
+    _link(46, "Memo: Current Liabilities", 49, indent=True)
 
-    style_row_header(ws.cell(row=57, column=1), "Balance Check (Assets = Liab + Equity + NCI)", is_bold=True)
+    style_row_header(ws.cell(row=47, column=1), "Balance Check (Assets = Liab + Equity + NCI)", is_bold=True)
     for i, cl in enumerate(col_letters):
-        c = ws.cell(row=57, column=3 + i)
-        c.value = f'=IF(AND(ISNUMBER({cl}54),ISNUMBER({cl}45)), IF(ABS({cl}54-{cl}45)<1.0, "OK", "CHECK"), "")'
+        c = ws.cell(row=47, column=3 + i)
+        c.value = f'=IF(AND(ISNUMBER({cl}44),ISNUMBER({cl}35)), IF(ABS({cl}44-{cl}35)<1.0, "OK", "CHECK"), "")'
         c.font = Font(name="Calibri", size=10, bold=True, color="008000")
         c.alignment = Alignment(horizontal="center", vertical="center")
         c.border = DATA_BORDER
 
-    # 3. CASH FLOW STATEMENT (Rows 59..65)
-    _hdr_band(59, f"3. CASH FLOW STATEMENT ({unit_lbl})")
-    _link(60, "Cash Flow from Operating Activities (CFO)", 52, bold=True)
-    _link(61, "Capital Expenditures (CapEx)", 53, indent=True)
-    _link(62, "Cash Flow from Investing Activities (CFI)", 54, indent=True)
-    _link(63, "Cash Flow from Financing Activities (CFF)", 55, indent=True)
-    _calc(64, "Free Cash Flow (FCF = CFO - CapEx)", lambda c, p: f'=IF(AND(ISNUMBER({c}60),ISNUMBER({c}61)), {c}60-ABS({c}61), IF(ISNUMBER({c}60), {c}60, ""))', bold=True, fill=HIGHLIGHT_FILL, border=TOTAL_BORDER)
-    _calc(65, "  Cash Conversion (CFO / EBITDA %)", lambda c, p: f'=IF(AND(ISNUMBER({c}60),ISNUMBER({c}22),{c}22<>0), {c}60/{c}22, "")', NUM_FMT_PERCENTAGE, indent=True)
+    # 3. CASH FLOW STATEMENT (Rows 49..55)
+    _hdr_band(49, f"3. CASH FLOW STATEMENT ({unit_lbl})")
+    _link(50, "Cash Flow from Operating Activities (CFO)", 52, bold=True)
+    _link(51, "Capital Expenditures (CapEx)", 53, indent=True)
+    _link(52, "Cash Flow from Investing Activities (CFI)", 54, indent=True)
+    _link(53, "Cash Flow from Financing Activities (CFF)", 55, indent=True)
+    _calc(54, "Free Cash Flow (FCF = CFO - CapEx)", lambda c, p: f'=IF(AND(ISNUMBER({c}50),ISNUMBER({c}51)), {c}50-ABS({c}51), IF(ISNUMBER({c}50), {c}50, ""))', bold=True, fill=HIGHLIGHT_FILL, border=TOTAL_BORDER)
+    _calc(55, "  Cash Conversion (CFO / EBITDA %)", lambda c, p: f'=IF(AND(ISNUMBER({c}50),ISNUMBER({c}12),{c}12<>0), {c}50/{c}12, "")', NUM_FMT_PERCENTAGE, indent=True)
 
     autofit_columns(ws, min_col=1, max_col=14)
     return ws
@@ -721,7 +751,7 @@ def _build_common_size(wb, num_years: int = 10) -> openpyxl.worksheet.worksheet.
     """Tab 4: Common Size — Income Statement (% Sales) & Balance Sheet (% Assets)."""
     ws = wb.create_sheet(title="Common Size")
     ws.views.sheetView[0].showGridLines = True
-    ws.freeze_panes = "C15"
+    ws.freeze_panes = "C5"
 
     ws.merge_cells("A1:N1")
     ws["A1"].value = "COMMON-SIZE FINANCIAL STATEMENTS (% OF SALES & ASSETS)"
@@ -736,69 +766,69 @@ def _build_common_size(wb, num_years: int = 10) -> openpyxl.worksheet.worksheet.
     ws["A2"].fill = ACCENT_FILL
     ws.row_dimensions[2].height = 18
 
-    ws.cell(row=14, column=1, value="Line Item (% of Sales / Assets)").font = HEADER_FONT
-    ws.cell(row=14, column=1).fill = NAVY_FILL
+    ws.cell(row=4, column=1, value="Line Item (% of Sales / Assets)").font = HEADER_FONT
+    ws.cell(row=4, column=1).fill = NAVY_FILL
     col_letters = [get_column_letter(3 + i) for i in range(num_years)]
     start_c, end_c = col_letters[0], col_letters[-1]
     avg_col = get_column_letter(3 + num_years)
     for i, cl in enumerate(col_letters):
-        c = ws.cell(row=14, column=3 + i, value=f"=HistoricalFS!{cl}14")
+        c = ws.cell(row=4, column=3 + i, value=f"=HistoricalFS!{cl}4")
         c.font = HEADER_FONT
         c.fill = NAVY_FILL
         c.alignment = Alignment(horizontal="center", vertical="center")
-    ws.cell(row=14, column=3 + num_years, value=f"{num_years}Y Average").font = HEADER_FONT
-    ws.cell(row=14, column=3 + num_years).fill = NAVY_FILL
-    ws.cell(row=14, column=4 + num_years, value=f"{num_years}Y Change").font = HEADER_FONT
-    ws.cell(row=14, column=4 + num_years).fill = NAVY_FILL
+    ws.cell(row=4, column=3 + num_years, value=f"{num_years}Y Average").font = HEADER_FONT
+    ws.cell(row=4, column=3 + num_years).fill = NAVY_FILL
+    ws.cell(row=4, column=4 + num_years, value=f"{num_years}Y Change").font = HEADER_FONT
+    ws.cell(row=4, column=4 + num_years).fill = NAVY_FILL
 
     cs_is = [
-        ("Revenue / Sales", 16, 15, True),
-        ("Cost of Goods Sold (COGS)", 18, 16, False),
-        ("Gross Profit Margin", 19, 17, True),
-        ("Operating Expenses (SG&A excl. D&A)", 21, 18, False),
-        ("EBITDA Margin", 22, 19, True),
-        ("Depreciation & Amortization", 24, 20, False),
-        ("Operating Profit (EBIT) Margin", 25, 21, True),
-        ("Other Income % Sales", 26, 22, False),
-        ("Interest Expense % Sales", 27, 23, False),
-        ("Profit Before Tax (EBT) Margin", 28, 24, True),
-        ("Tax Expense % Sales", 29, 25, False),
-        ("Net Profit Margin", 32, 26, True),
+        ("Revenue / Sales", 6, 5, True),
+        ("Cost of Goods Sold (COGS)", 8, 6, False),
+        ("Gross Profit Margin", 9, 7, True),
+        ("Operating Expenses (SG&A excl. D&A)", 11, 8, False),
+        ("EBITDA Margin", 12, 9, True),
+        ("Depreciation & Amortization", 14, 10, False),
+        ("Operating Profit (EBIT) Margin", 15, 11, True),
+        ("Other Income % Sales", 16, 12, False),
+        ("Interest Expense % Sales", 17, 13, False),
+        ("Profit Before Tax (EBT) Margin", 18, 14, True),
+        ("Tax Expense % Sales", 19, 15, False),
+        ("Net Profit Margin", 22, 16, True),
     ]
     for lbl, h_r, t_r, is_b in cs_is:
         style_row_header(ws.cell(row=t_r, column=1), lbl, is_bold=is_b)
         for i, cl in enumerate(col_letters):
-            f_str = f'=IF(AND(ISNUMBER(HistoricalFS!{cl}{h_r}),ISNUMBER(HistoricalFS!{cl}$16),HistoricalFS!{cl}$16>0), HistoricalFS!{cl}{h_r}/HistoricalFS!{cl}$16, "")'
+            f_str = f'=IF(AND(ISNUMBER(HistoricalFS!{cl}{h_r}),ISNUMBER(HistoricalFS!{cl}$6),HistoricalFS!{cl}$6>0), HistoricalFS!{cl}{h_r}/HistoricalFS!{cl}$6, "")'
             format_cell(ws.cell(row=t_r, column=3 + i), f_str, NUM_FMT_PERCENTAGE, GREEN_LINK_BOLD if is_b else GREEN_LINK_FONT)
         format_cell(ws.cell(row=t_r, column=3 + num_years), f'=IFERROR(AVERAGEIF({start_c}{t_r}:{end_c}{t_r}, "<>0"), "")', NUM_FMT_PERCENTAGE, BLACK_FORMULA_BOLD)
         format_cell(ws.cell(row=t_r, column=4 + num_years), f'=IF(AND(ISNUMBER({end_c}{t_r}),ISNUMBER({start_c}{t_r})), {end_c}{t_r}-{start_c}{t_r}, "")', NUM_FMT_PERCENTAGE, BLACK_FORMULA_FONT)
 
-    ws.cell(row=28, column=1, value="BALANCE SHEET (% OF TOTAL ASSETS)").font = HEADER_FONT
-    ws.cell(row=28, column=1).fill = SUBHEADER_FILL
+    ws.cell(row=18, column=1, value="BALANCE SHEET (% OF TOTAL ASSETS)").font = HEADER_FONT
+    ws.cell(row=18, column=1).fill = SUBHEADER_FILL
     for i in range(num_years + 2):
-        ws.cell(row=28, column=3 + i).fill = SUBHEADER_FILL
+        ws.cell(row=18, column=3 + i).fill = SUBHEADER_FILL
 
     cs_bs = [
-        ("Net Block (Fixed Assets)", 47, 29),
-        ("Capital Work-in-Progress (CWIP)", 48, 30),
-        ("Investments", 49, 31),
-        ("Trade Receivables", 50, 32),
-        ("Cash & Bank Balances", 51, 33),
-        ("Inventories", 52, 34),
-        ("Other Assets", 53, 35),
+        ("Net Block (Fixed Assets)", 37, 19),
+        ("Capital Work-in-Progress (CWIP)", 38, 20),
+        ("Investments", 39, 21),
+        ("Trade Receivables", 40, 22),
+        ("Cash & Bank Balances", 41, 23),
+        ("Inventories", 42, 24),
+        ("Other Assets", 43, 25),
     ]
     for lbl, h_r, t_r in cs_bs:
         style_row_header(ws.cell(row=t_r, column=1), lbl)
         for i, cl in enumerate(col_letters):
-            f_str = f'=IF(AND(ISNUMBER(HistoricalFS!{cl}{h_r}),ISNUMBER(HistoricalFS!{cl}$54),HistoricalFS!{cl}$54>0), HistoricalFS!{cl}{h_r}/HistoricalFS!{cl}$54, "")'
+            f_str = f'=IF(AND(ISNUMBER(HistoricalFS!{cl}{h_r}),ISNUMBER(HistoricalFS!{cl}$44),HistoricalFS!{cl}$44>0), HistoricalFS!{cl}{h_r}/HistoricalFS!{cl}$44, "")'
             format_cell(ws.cell(row=t_r, column=3 + i), f_str, NUM_FMT_PERCENTAGE, GREEN_LINK_FONT)
         format_cell(ws.cell(row=t_r, column=3 + num_years), f'=IFERROR(AVERAGEIF({start_c}{t_r}:{end_c}{t_r}, "<>0"), "")', NUM_FMT_PERCENTAGE, BLACK_FORMULA_BOLD)
         format_cell(ws.cell(row=t_r, column=4 + num_years), f'=IF(AND(ISNUMBER({end_c}{t_r}),ISNUMBER({start_c}{t_r})), {end_c}{t_r}-{start_c}{t_r}, "")', NUM_FMT_PERCENTAGE, BLACK_FORMULA_FONT)
 
-    style_row_header(ws.cell(row=36, column=1), "Total Assets (% Check)", is_bold=True)
+    style_row_header(ws.cell(row=26, column=1), "Total Assets (% Check)", is_bold=True)
     for i, cl in enumerate(col_letters):
-        format_cell(ws.cell(row=36, column=3 + i), f'=IF(ISNUMBER(HistoricalFS!{cl}$54), SUM({cl}29:{cl}35), "")', NUM_FMT_PERCENTAGE, BLACK_FORMULA_BOLD, fill=ACCENT_FILL, border=TOTAL_BORDER)
-    format_cell(ws.cell(row=36, column=3 + num_years), f'=IFERROR(AVERAGEIF({start_c}36:{end_c}36, "<>0"), "")', NUM_FMT_PERCENTAGE, BLACK_FORMULA_BOLD, fill=ACCENT_FILL, border=TOTAL_BORDER)
+        format_cell(ws.cell(row=26, column=3 + i), f'=IF(ISNUMBER(HistoricalFS!{cl}$44), SUM({cl}19:{cl}25), "")', NUM_FMT_PERCENTAGE, BLACK_FORMULA_BOLD, fill=ACCENT_FILL, border=TOTAL_BORDER)
+    format_cell(ws.cell(row=26, column=3 + num_years), f'=IFERROR(AVERAGEIF({start_c}26:{end_c}26, "<>0"), "")', NUM_FMT_PERCENTAGE, BLACK_FORMULA_BOLD, fill=ACCENT_FILL, border=TOTAL_BORDER)
 
     autofit_columns(ws, min_col=1, max_col=16)
     return ws
@@ -808,7 +838,7 @@ def _build_ratio_analysis(wb, num_years: int = 10) -> openpyxl.worksheet.workshe
     """Tab 5: Ratio Analysis — 5 Grouped Sections with Current Ratio = CA / CL & blank-safe stats."""
     ws = wb.create_sheet(title="Ratio Analysis")
     ws.views.sheetView[0].showGridLines = True
-    ws.freeze_panes = "C15"
+    ws.freeze_panes = "C5"
 
     ws.merge_cells("A1:N1")
     ws["A1"].value = f"{num_years}-YEAR INSTITUTIONAL FINANCIAL RATIO ANALYSIS"
@@ -823,19 +853,19 @@ def _build_ratio_analysis(wb, num_years: int = 10) -> openpyxl.worksheet.workshe
     ws["A2"].fill = ACCENT_FILL
     ws.row_dimensions[2].height = 18
 
-    ws.cell(row=14, column=1, value="Ratio Metric").font = HEADER_FONT
-    ws.cell(row=14, column=1).fill = NAVY_FILL
+    ws.cell(row=4, column=1, value="Ratio Metric").font = HEADER_FONT
+    ws.cell(row=4, column=1).fill = NAVY_FILL
     col_letters = [get_column_letter(3 + i) for i in range(num_years)]
     start_c, end_c = col_letters[0], col_letters[-1]
     for i, cl in enumerate(col_letters):
-        c = ws.cell(row=14, column=3 + i, value=f"=HistoricalFS!{cl}14")
+        c = ws.cell(row=4, column=3 + i, value=f"=HistoricalFS!{cl}4")
         c.font = HEADER_FONT
         c.fill = NAVY_FILL
         c.alignment = Alignment(horizontal="center", vertical="center")
-    ws.cell(row=14, column=3 + num_years, value=f"{num_years}Y Mean").font = HEADER_FONT
-    ws.cell(row=14, column=3 + num_years).fill = NAVY_FILL
-    ws.cell(row=14, column=4 + num_years, value=f"{num_years}Y Median").font = HEADER_FONT
-    ws.cell(row=14, column=4 + num_years).fill = NAVY_FILL
+    ws.cell(row=4, column=3 + num_years, value=f"{num_years}Y Mean").font = HEADER_FONT
+    ws.cell(row=4, column=3 + num_years).fill = NAVY_FILL
+    ws.cell(row=4, column=4 + num_years, value=f"{num_years}Y Median").font = HEADER_FONT
+    ws.cell(row=4, column=4 + num_years).fill = NAVY_FILL
 
     def _yoy(row_i: int, c: str, p: Optional[str]) -> str:
         if p is None:
@@ -844,41 +874,41 @@ def _build_ratio_analysis(wb, num_years: int = 10) -> openpyxl.worksheet.workshe
 
     sections = [
         ("1. GROWTH RATIOS", [
-            ("Sales Growth %", lambda c, p: "" if p is None else f"=HistoricalFS!{c}17", NUM_FMT_PERCENTAGE),
-            ("EBITDA Growth %", lambda c, p: _yoy(22, c, p), NUM_FMT_PERCENTAGE),
-            ("EBIT Growth %", lambda c, p: _yoy(25, c, p), NUM_FMT_PERCENTAGE),
-            ("Net Profit Growth %", lambda c, p: _yoy(32, c, p), NUM_FMT_PERCENTAGE),
+            ("Sales Growth %", lambda c, p: "" if p is None else f"=HistoricalFS!{c}7", NUM_FMT_PERCENTAGE),
+            ("EBITDA Growth %", lambda c, p: _yoy(12, c, p), NUM_FMT_PERCENTAGE),
+            ("EBIT Growth %", lambda c, p: _yoy(15, c, p), NUM_FMT_PERCENTAGE),
+            ("Net Profit Growth %", lambda c, p: _yoy(22, c, p), NUM_FMT_PERCENTAGE),
         ]),
         ("2. MARGINS & PROFITABILITY", [
-            ("Gross Profit Margin %", lambda c, p: f'=IF(ISNUMBER(HistoricalFS!{c}20), HistoricalFS!{c}20, "")', NUM_FMT_PERCENTAGE),
-            ("EBITDA Margin %", lambda c, p: f'=IF(ISNUMBER(HistoricalFS!{c}23), HistoricalFS!{c}23, "")', NUM_FMT_PERCENTAGE),
-            ("Operating Margin (OPM) %", lambda c, p: f'=IF(AND(ISNUMBER(HistoricalFS!{c}25),ISNUMBER(HistoricalFS!{c}16),HistoricalFS!{c}16>0), HistoricalFS!{c}25/HistoricalFS!{c}16, "")', NUM_FMT_PERCENTAGE),
-            ("Net Profit Margin %", lambda c, p: f'=IF(ISNUMBER(HistoricalFS!{c}33), HistoricalFS!{c}33, "")', NUM_FMT_PERCENTAGE),
+            ("Gross Profit Margin %", lambda c, p: f'=IF(ISNUMBER(HistoricalFS!{c}10), HistoricalFS!{c}10, "")', NUM_FMT_PERCENTAGE),
+            ("EBITDA Margin %", lambda c, p: f'=IF(ISNUMBER(HistoricalFS!{c}13), HistoricalFS!{c}13, "")', NUM_FMT_PERCENTAGE),
+            ("Operating Margin (OPM) %", lambda c, p: f'=IF(AND(ISNUMBER(HistoricalFS!{c}15),ISNUMBER(HistoricalFS!{c}6),HistoricalFS!{c}6>0), HistoricalFS!{c}15/HistoricalFS!{c}6, "")', NUM_FMT_PERCENTAGE),
+            ("Net Profit Margin %", lambda c, p: f'=IF(ISNUMBER(HistoricalFS!{c}23), HistoricalFS!{c}23, "")', NUM_FMT_PERCENTAGE),
         ]),
         ("3. RETURNS & SOLVENCY", [
-            ("Return on Capital Employed (ROCE) %", lambda c, p: f'=IF(AND(ISNUMBER(HistoricalFS!{c}25),ISNUMBER(HistoricalFS!{c}40),ISNUMBER(HistoricalFS!{c}42)), IF((HistoricalFS!{c}40+HistoricalFS!{c}42)>0, HistoricalFS!{c}25/(HistoricalFS!{c}40+HistoricalFS!{c}42), ""), "")', NUM_FMT_PERCENTAGE),
-            ("Return on Equity (ROE) %", lambda c, p: f'=IF(AND(ISNUMBER(HistoricalFS!{c}32),ISNUMBER(HistoricalFS!{c}40),HistoricalFS!{c}40>0), HistoricalFS!{c}32/HistoricalFS!{c}40, "")', NUM_FMT_PERCENTAGE),
-            ("Return on Assets (ROA) %", lambda c, p: f'=IF(AND(ISNUMBER(HistoricalFS!{c}32),ISNUMBER(HistoricalFS!{c}54),HistoricalFS!{c}54>0), HistoricalFS!{c}32/HistoricalFS!{c}54, "")', NUM_FMT_PERCENTAGE),
-            ("Debt-to-Equity Ratio (x)", lambda c, p: f'=IF(AND(ISNUMBER(HistoricalFS!{c}42),ISNUMBER(HistoricalFS!{c}40),HistoricalFS!{c}40>0), HistoricalFS!{c}42/HistoricalFS!{c}40, "")', NUM_FMT_MULTIPLE),
-            ("Interest Coverage Ratio (x)", lambda c, p: f'=IF(AND(ISNUMBER(HistoricalFS!{c}25),ISNUMBER(HistoricalFS!{c}27),HistoricalFS!{c}27>0), HistoricalFS!{c}25/HistoricalFS!{c}27, "")', NUM_FMT_MULTIPLE),
-            ("Current Ratio (x)", lambda c, p: f'=IF(AND(ISNUMBER(HistoricalFS!{c}55),ISNUMBER(HistoricalFS!{c}56),HistoricalFS!{c}56>0), HistoricalFS!{c}55/HistoricalFS!{c}56, "")', NUM_FMT_MULTIPLE),
+            ("Return on Capital Employed (ROCE) %", lambda c, p: f'=IF(AND(ISNUMBER(HistoricalFS!{c}15),ISNUMBER(HistoricalFS!{c}30),ISNUMBER(HistoricalFS!{c}32)), IF((HistoricalFS!{c}30+HistoricalFS!{c}32)>0, HistoricalFS!{c}15/(HistoricalFS!{c}30+HistoricalFS!{c}32), ""), "")', NUM_FMT_PERCENTAGE),
+            ("Return on Equity (ROE) %", lambda c, p: f'=IF(AND(ISNUMBER(HistoricalFS!{c}22),ISNUMBER(HistoricalFS!{c}30),HistoricalFS!{c}30>0), HistoricalFS!{c}22/HistoricalFS!{c}30, "")', NUM_FMT_PERCENTAGE),
+            ("Return on Assets (ROA) %", lambda c, p: f'=IF(AND(ISNUMBER(HistoricalFS!{c}22),ISNUMBER(HistoricalFS!{c}44),HistoricalFS!{c}44>0), HistoricalFS!{c}22/HistoricalFS!{c}44, "")', NUM_FMT_PERCENTAGE),
+            ("Debt-to-Equity Ratio (x)", lambda c, p: f'=IF(AND(ISNUMBER(HistoricalFS!{c}32),ISNUMBER(HistoricalFS!{c}30),HistoricalFS!{c}30>0), HistoricalFS!{c}32/HistoricalFS!{c}30, "")', NUM_FMT_MULTIPLE),
+            ("Interest Coverage Ratio (x)", lambda c, p: f'=IF(AND(ISNUMBER(HistoricalFS!{c}15),ISNUMBER(HistoricalFS!{c}17),HistoricalFS!{c}17>0), HistoricalFS!{c}15/HistoricalFS!{c}17, "")', NUM_FMT_MULTIPLE),
+            ("Current Ratio (x)", lambda c, p: f'=IF(AND(ISNUMBER(HistoricalFS!{c}45),ISNUMBER(HistoricalFS!{c}46),HistoricalFS!{c}46>0), HistoricalFS!{c}45/HistoricalFS!{c}46, "")', NUM_FMT_MULTIPLE),
         ]),
         ("4. EFFICIENCY & WORKING CAPITAL", [
-            ("Debtor Turnover (x)", lambda c, p: f'=IF(AND(ISNUMBER(HistoricalFS!{c}16),ISNUMBER(HistoricalFS!{c}50),HistoricalFS!{c}50>0), HistoricalFS!{c}16/HistoricalFS!{c}50, "")', NUM_FMT_MULTIPLE),
-            ("Debtor Days (DSO)", lambda c, p: f'=IF(AND(ISNUMBER(HistoricalFS!{c}16),HistoricalFS!{c}16>0,ISNUMBER(HistoricalFS!{c}50)), (HistoricalFS!{c}50*365)/HistoricalFS!{c}16, "")', NUM_FMT_INTEGER),
-            ("Inventory Turnover (x)", lambda c, p: f'=IF(AND(ISNUMBER(HistoricalFS!{c}18),ISNUMBER(HistoricalFS!{c}52),HistoricalFS!{c}52>0), HistoricalFS!{c}18/HistoricalFS!{c}52, "")', NUM_FMT_MULTIPLE),
-            ("Inventory Days (DIO)", lambda c, p: f'=IF(AND(ISNUMBER(HistoricalFS!{c}18),HistoricalFS!{c}18>0,ISNUMBER(HistoricalFS!{c}52)), (HistoricalFS!{c}52*365)/HistoricalFS!{c}18, "")', NUM_FMT_INTEGER),
-            ("Asset Turnover (x)", lambda c, p: f'=IF(AND(ISNUMBER(HistoricalFS!{c}16),ISNUMBER(HistoricalFS!{c}54),HistoricalFS!{c}54>0), HistoricalFS!{c}16/HistoricalFS!{c}54, "")', NUM_FMT_MULTIPLE),
+            ("Debtor Turnover (x)", lambda c, p: f'=IF(AND(ISNUMBER(HistoricalFS!{c}6),ISNUMBER(HistoricalFS!{c}40),HistoricalFS!{c}40>0), HistoricalFS!{c}6/HistoricalFS!{c}40, "")', NUM_FMT_MULTIPLE),
+            ("Debtor Days (DSO)", lambda c, p: f'=IF(AND(ISNUMBER(HistoricalFS!{c}6),HistoricalFS!{c}6>0,ISNUMBER(HistoricalFS!{c}40)), (HistoricalFS!{c}40*365)/HistoricalFS!{c}6, "")', NUM_FMT_INTEGER),
+            ("Inventory Turnover (x)", lambda c, p: f'=IF(AND(ISNUMBER(HistoricalFS!{c}8),ISNUMBER(HistoricalFS!{c}42),HistoricalFS!{c}42>0), HistoricalFS!{c}8/HistoricalFS!{c}42, "")', NUM_FMT_MULTIPLE),
+            ("Inventory Days (DIO)", lambda c, p: f'=IF(AND(ISNUMBER(HistoricalFS!{c}8),HistoricalFS!{c}8>0,ISNUMBER(HistoricalFS!{c}42)), (HistoricalFS!{c}42*365)/HistoricalFS!{c}8, "")', NUM_FMT_INTEGER),
+            ("Asset Turnover (x)", lambda c, p: f'=IF(AND(ISNUMBER(HistoricalFS!{c}6),ISNUMBER(HistoricalFS!{c}44),HistoricalFS!{c}44>0), HistoricalFS!{c}6/HistoricalFS!{c}44, "")', NUM_FMT_MULTIPLE),
         ]),
         ("5. CASH GENERATION & QUALITY", [
-            ("CFO / Sales %", lambda c, p: f'=IF(AND(ISNUMBER(HistoricalFS!{c}60),ISNUMBER(HistoricalFS!{c}16),HistoricalFS!{c}16>0), HistoricalFS!{c}60/HistoricalFS!{c}16, "")', NUM_FMT_PERCENTAGE),
-            ("CFO / Net Profit (Cash Conversion x)", lambda c, p: f'=IF(AND(ISNUMBER(HistoricalFS!{c}60),ISNUMBER(HistoricalFS!{c}32),HistoricalFS!{c}32<>0), HistoricalFS!{c}60/HistoricalFS!{c}32, "")', NUM_FMT_MULTIPLE),
-            ("FCF / Net Profit (x)", lambda c, p: f'=IF(AND(ISNUMBER(HistoricalFS!{c}64),ISNUMBER(HistoricalFS!{c}32),HistoricalFS!{c}32<>0), HistoricalFS!{c}64/HistoricalFS!{c}32, "")', NUM_FMT_MULTIPLE),
-            ("CapEx as % of Sales", lambda c, p: f'=IF(AND(ISNUMBER(HistoricalFS!{c}61),ISNUMBER(HistoricalFS!{c}16),HistoricalFS!{c}16>0), ABS(HistoricalFS!{c}61)/HistoricalFS!{c}16, "")', NUM_FMT_PERCENTAGE),
+            ("CFO / Sales %", lambda c, p: f'=IF(AND(ISNUMBER(HistoricalFS!{c}50),ISNUMBER(HistoricalFS!{c}6),HistoricalFS!{c}6>0), HistoricalFS!{c}50/HistoricalFS!{c}6, "")', NUM_FMT_PERCENTAGE),
+            ("CFO / Net Profit (Cash Conversion x)", lambda c, p: f'=IF(AND(ISNUMBER(HistoricalFS!{c}50),ISNUMBER(HistoricalFS!{c}22),HistoricalFS!{c}22<>0), HistoricalFS!{c}50/HistoricalFS!{c}22, "")', NUM_FMT_MULTIPLE),
+            ("FCF / Net Profit (x)", lambda c, p: f'=IF(AND(ISNUMBER(HistoricalFS!{c}54),ISNUMBER(HistoricalFS!{c}22),HistoricalFS!{c}22<>0), HistoricalFS!{c}54/HistoricalFS!{c}22, "")', NUM_FMT_MULTIPLE),
+            ("CapEx as % of Sales", lambda c, p: f'=IF(AND(ISNUMBER(HistoricalFS!{c}51),ISNUMBER(HistoricalFS!{c}6),HistoricalFS!{c}6>0), ABS(HistoricalFS!{c}51)/HistoricalFS!{c}6, "")', NUM_FMT_PERCENTAGE),
         ]),
     ]
 
-    curr_row = 15
+    curr_row = 5
     for sec_title, items in sections:
         ws.cell(row=curr_row, column=1, value=sec_title).font = HEADER_FONT
         ws.cell(row=curr_row, column=1).fill = SUBHEADER_FILL
@@ -1024,7 +1054,7 @@ def _build_forecast(
     """Tab 7: Forecast — Dynamic 10Y Historical + Projected P&L with zero circular refs."""
     ws = wb.create_sheet(title="Forecast")
     ws.views.sheetView[0].showGridLines = True
-    ws.freeze_panes = "C15"
+    ws.freeze_panes = "C5"
 
     horizon = max(5, min(10, int(projection_years or 5)))
     is_inr = (currency or "INR").upper() == "INR"
@@ -1045,44 +1075,44 @@ def _build_forecast(
     ws["A2"].fill = ACCENT_FILL
     ws.row_dimensions[2].height = 18
 
-    ws.cell(row=14, column=1, value=f"Line Item ({unit_lbl})").font = HEADER_FONT
-    ws.cell(row=14, column=1).fill = NAVY_FILL
+    ws.cell(row=4, column=1, value=f"Line Item ({unit_lbl})").font = HEADER_FONT
+    ws.cell(row=4, column=1).fill = NAVY_FILL
 
     hist_cols = [get_column_letter(3 + i) for i in range(num_hist)]
     for i, cl in enumerate(hist_cols):
-        c = ws.cell(row=14, column=3 + i, value=f"=HistoricalFS!{cl}14")
+        c = ws.cell(row=4, column=3 + i, value=f"=HistoricalFS!{cl}4")
         c.font = HEADER_FONT
         c.fill = NAVY_FILL
         c.alignment = Alignment(horizontal="center", vertical="center")
 
     proj_cols = [get_column_letter(3 + num_hist + i) for i in range(horizon)]
     for i, pc in enumerate(proj_cols):
-        c = ws.cell(row=14, column=3 + num_hist + i, value=f"FY{str(latest_fy + 1 + i)[-2:]}E")
+        c = ws.cell(row=4, column=3 + num_hist + i, value=f"FY{str(latest_fy + 1 + i)[-2:]}E")
         c.font = HEADER_FONT
         c.fill = DEEP_NAVY_FILL
         c.alignment = Alignment(horizontal="center", vertical="center")
 
-    # Row 15: Sales (anchored at latest_hist_col -> non-circular forward chain)
-    style_row_header(ws.cell(row=15, column=1), "Sales / Revenue", is_bold=True)
+    # Row 5: Sales (anchored at latest_hist_col -> non-circular forward chain)
+    style_row_header(ws.cell(row=5, column=1), "Sales / Revenue", is_bold=True)
     for i, hc in enumerate(hist_cols):
-        format_cell(ws.cell(row=15, column=3 + i), f"=HistoricalFS!{hc}16", acct_fmt, GREEN_LINK_BOLD)
+        format_cell(ws.cell(row=5, column=3 + i), f"=HistoricalFS!{hc}6", acct_fmt, GREEN_LINK_BOLD)
     last_h = latest_hist_col or hist_cols[-1]
-    format_cell(ws.cell(row=15, column=3 + num_hist), f"={last_h}15*(1+Assumptions!C6)", acct_fmt, BLACK_FORMULA_BOLD, fill=ACCENT_FILL)
+    format_cell(ws.cell(row=5, column=3 + num_hist), f"={last_h}5*(1+Assumptions!C6)", acct_fmt, BLACK_FORMULA_BOLD, fill=ACCENT_FILL)
     for i in range(1, horizon):
         ac = get_column_letter(3 + i)
-        format_cell(ws.cell(row=15, column=3 + num_hist + i), f"={proj_cols[i - 1]}15*(1+Assumptions!{ac}6)", acct_fmt, BLACK_FORMULA_BOLD, fill=ACCENT_FILL)
+        format_cell(ws.cell(row=5, column=3 + num_hist + i), f"={proj_cols[i - 1]}5*(1+Assumptions!{ac}6)", acct_fmt, BLACK_FORMULA_BOLD, fill=ACCENT_FILL)
 
     rows_fc = [
-        (16, "  Sales Growth Rate %", True, lambda c: f"=HistoricalFS!{c}17", lambda c, ac: f"=Assumptions!{ac}6", NUM_FMT_PERCENTAGE, False),
-        (17, "EBITDA", False, lambda c: f"=HistoricalFS!{c}22", lambda c, ac: f"={c}15*Assumptions!{ac}7", acct_fmt, True),
-        (18, "  EBITDA Margin %", True, lambda c: f"=HistoricalFS!{c}23", lambda c, ac: f"={c}17/{c}15", NUM_FMT_PERCENTAGE, False),
-        (19, "Depreciation & Amortization (D&A)", True, lambda c: f"=HistoricalFS!{c}24", lambda c, ac: f"={c}15*Assumptions!{ac}8", acct_fmt, False),
-        (20, "Operating Profit (EBIT)", False, lambda c: f"=HistoricalFS!{c}25", lambda c, ac: f"={c}17-{c}19", acct_fmt, True),
-        (21, "Other Income", True, lambda c: f"=HistoricalFS!{c}26", lambda c, ac: f"={c}15*Assumptions!{ac}9", acct_fmt, False),
-        (22, "Interest Expense", True, lambda c: f"=HistoricalFS!{c}27", lambda c, ac: f"={c}15*Assumptions!{ac}10", acct_fmt, False),
-        (23, "Profit Before Tax (EBT)", False, lambda c: f"=HistoricalFS!{c}28", lambda c, ac: f"={c}20+{c}21-{c}22", acct_fmt, True),
-        (24, "Tax Expense", True, lambda c: f"=HistoricalFS!{c}29", lambda c, ac: f"=IF({c}23>0, {c}23*Assumptions!{ac}11, 0)", acct_fmt, False),
-        (25, "Net Profit (PAT)", False, lambda c: f"=HistoricalFS!{c}32", lambda c, ac: f"={c}23-{c}24", acct_fmt, True),
+        (6, "  Sales Growth Rate %", True, lambda c: f'=IF(ISNUMBER(HistoricalFS!{c}7), HistoricalFS!{c}7, "")', lambda c, ac: f"=Assumptions!{ac}6", NUM_FMT_PERCENTAGE, False),
+        (7, "EBITDA", False, lambda c: f"=HistoricalFS!{c}12", lambda c, ac: f"={c}5*Assumptions!{ac}7", acct_fmt, True),
+        (8, "  EBITDA Margin %", True, lambda c: f"=HistoricalFS!{c}13", lambda c, ac: f"={c}7/{c}5", NUM_FMT_PERCENTAGE, False),
+        (9, "Depreciation & Amortization (D&A)", True, lambda c: f"=HistoricalFS!{c}14", lambda c, ac: f"={c}5*Assumptions!{ac}8", acct_fmt, False),
+        (10, "Operating Profit (EBIT)", False, lambda c: f"=HistoricalFS!{c}15", lambda c, ac: f"={c}7-{c}9", acct_fmt, True),
+        (11, "Other Income", True, lambda c: f"=HistoricalFS!{c}16", lambda c, ac: f"={c}5*Assumptions!{ac}9", acct_fmt, False),
+        (12, "Interest Expense", True, lambda c: f"=HistoricalFS!{c}17", lambda c, ac: f"={c}5*Assumptions!{ac}10", acct_fmt, False),
+        (13, "Profit Before Tax (EBT)", False, lambda c: f"=HistoricalFS!{c}18", lambda c, ac: f"={c}10+{c}11-{c}12", acct_fmt, True),
+        (14, "Tax Expense", True, lambda c: f"=HistoricalFS!{c}19", lambda c, ac: f"=IF({c}13>0, {c}13*Assumptions!{ac}11, 0)", acct_fmt, False),
+        (15, "Net Profit (PAT)", False, lambda c: f"=HistoricalFS!{c}22", lambda c, ac: f"={c}13-{c}14", acct_fmt, True),
     ]
     for r_i, lbl, ind, h_fn, p_fn, fmt, is_b in rows_fc:
         style_row_header(ws.cell(row=r_i, column=1), lbl, is_bold=is_b, is_indent=ind)
@@ -1095,8 +1125,8 @@ def _build_forecast(
                 p_fn(pc, ac),
                 fmt,
                 BLACK_FORMULA_BOLD if is_b else BLACK_FORMULA_FONT,
-                fill=HIGHLIGHT_FILL if r_i == 25 else (ACCENT_FILL if is_b else None),
-                border=TOTAL_BORDER if r_i == 25 else DATA_BORDER,
+                fill=HIGHLIGHT_FILL if r_i == 15 else (ACCENT_FILL if is_b else None),
+                border=TOTAL_BORDER if r_i == 15 else DATA_BORDER,
             )
 
     autofit_columns(ws, min_col=1, max_col=2 + num_hist + horizon)
@@ -1271,24 +1301,24 @@ def _build_intrinsic_growth(
     years_to_show = min(5, max(1, num_hist))
     hist_cols = [get_column_letter(3 + num_hist - years_to_show + i) for i in range(years_to_show)]
 
-    headers = [f"Fundamental Driver ({unit_lbl})"] + [f"=HistoricalFS!{c}14" for c in hist_cols] + ["Historical Average", "Historical Median"]
+    headers = [f"Fundamental Driver ({unit_lbl})"] + [f"=HistoricalFS!{c}4" for c in hist_cols] + ["Historical Average", "Historical Median"]
     for ci, h in enumerate(headers, start=1):
         c = ws.cell(row=5, column=ci, value=h)
         c.font = HEADER_FONT
         c.fill = NAVY_FILL
         c.alignment = Alignment(horizontal="left" if ci == 1 else "center", vertical="center")
 
-    # Note: HistoricalFS Net Block=47, CWIP=48, Trade Rec=50, Inv=52, Cash=51, CA=55, CL=56, OtherLiab=43, CapEx=61, D&A=24, EBIT=25
+    # Note: HistoricalFS Net Block=37, CWIP=38, Trade Rec=40, Inv=42, Cash=41, CA=45, CL=46, OtherLiab=33, CapEx=51, D&A=14, EBIT=15
     rows_def = [
-        ("Operating Profit (EBIT)", lambda hc, lc, prev_lc, r: f"=HistoricalFS!{hc}25", acct_fmt, True),
+        ("Operating Profit (EBIT)", lambda hc, lc, prev_lc, r: f"=HistoricalFS!{hc}15", acct_fmt, True),
         ("Marginal Tax Rate", lambda hc, lc, prev_lc, r: f"=WACC!$C${wacc_tax_row}", NUM_FMT_PERCENTAGE, False),
         ("NOPAT (EBIT * (1 - T))", lambda hc, lc, prev_lc, r: f"=IF(ISNUMBER({lc}6), {lc}6*(1-{lc}7), \"\")", acct_fmt, True),
-        ("Non-Cash Net Working Capital", lambda hc, lc, prev_lc, r: f"=IF(AND(ISNUMBER(HistoricalFS!{hc}55),ISNUMBER(HistoricalFS!{hc}56),ISNUMBER(HistoricalFS!{hc}51)), (HistoricalFS!{hc}55-HistoricalFS!{hc}51)-HistoricalFS!{hc}56, IF(ISNUMBER(HistoricalFS!{hc}50), HistoricalFS!{hc}50+IF(ISNUMBER(HistoricalFS!{hc}52),HistoricalFS!{hc}52,0)-IF(ISNUMBER(HistoricalFS!{hc}43),HistoricalFS!{hc}43,0), 0))", acct_fmt, False),
-        ("Net Fixed Assets + CWIP", lambda hc, lc, prev_lc, r: f"=IF(ISNUMBER(HistoricalFS!{hc}47), HistoricalFS!{hc}47+IF(ISNUMBER(HistoricalFS!{hc}48),HistoricalFS!{hc}48,0), 0)", acct_fmt, False),
+        ("Non-Cash Net Working Capital", lambda hc, lc, prev_lc, r: f"=IF(AND(ISNUMBER(HistoricalFS!{hc}45),ISNUMBER(HistoricalFS!{hc}46),ISNUMBER(HistoricalFS!{hc}41)), (HistoricalFS!{hc}45-HistoricalFS!{hc}41)-HistoricalFS!{hc}46, IF(ISNUMBER(HistoricalFS!{hc}40), HistoricalFS!{hc}40+IF(ISNUMBER(HistoricalFS!{hc}42),HistoricalFS!{hc}42,0)-IF(ISNUMBER(HistoricalFS!{hc}33),HistoricalFS!{hc}33,0), 0))", acct_fmt, False),
+        ("Net Fixed Assets + CWIP", lambda hc, lc, prev_lc, r: f"=IF(ISNUMBER(HistoricalFS!{hc}37), HistoricalFS!{hc}37+IF(ISNUMBER(HistoricalFS!{hc}38),HistoricalFS!{hc}38,0), 0)", acct_fmt, False),
         ("Total Invested Capital", lambda hc, lc, prev_lc, r: f"={lc}9+{lc}10", acct_fmt, True),
         ("Return on Invested Capital (ROIC %)", lambda hc, lc, prev_lc, r: f'=IF(AND(ISNUMBER({lc}8),ISNUMBER({lc}11),{lc}11>0), {lc}8/{lc}11, "")', NUM_FMT_PERCENTAGE, True),
-        ("Capital Expenditures (CapEx)", lambda hc, lc, prev_lc, r: f'=IF(ISNUMBER(HistoricalFS!{hc}61), ABS(HistoricalFS!{hc}61), 0)', acct_fmt, False),
-        ("Depreciation & Amortization (D&A)", lambda hc, lc, prev_lc, r: f'=IF(ISNUMBER(HistoricalFS!{hc}24), HistoricalFS!{hc}24, 0)', acct_fmt, False),
+        ("Capital Expenditures (CapEx)", lambda hc, lc, prev_lc, r: f'=IF(ISNUMBER(HistoricalFS!{hc}51), ABS(HistoricalFS!{hc}51), 0)', acct_fmt, False),
+        ("Depreciation & Amortization (D&A)", lambda hc, lc, prev_lc, r: f'=IF(ISNUMBER(HistoricalFS!{hc}14), HistoricalFS!{hc}14, 0)', acct_fmt, False),
         ("Net CapEx (CapEx - D&A)", lambda hc, lc, prev_lc, r: f"={lc}13-{lc}14", acct_fmt, False),
         ("Total Reinvestment (Net CapEx + Change in NWC)", lambda hc, lc, prev_lc, r: f"={lc}15+({lc}9-{prev_lc}9)" if prev_lc else f"={lc}15", acct_fmt, False),
         ("Reinvestment Rate % (Reinvestment / NOPAT)", lambda hc, lc, prev_lc, r: f'=IF(AND(ISNUMBER({lc}8),{lc}8>0), {lc}16/{lc}8, "")', NUM_FMT_PERCENTAGE, True),
@@ -1361,7 +1391,7 @@ def _build_dcf(
     ws.cell(row=5, column=2, value="Formula / Source").font = HEADER_FONT
     ws.cell(row=5, column=2).fill = NAVY_FILL
     for i, fc in enumerate(cols_forecast):
-        c = ws.cell(row=5, column=3 + i, value=f"=Forecast!{fc}14")
+        c = ws.cell(row=5, column=3 + i, value=f"=Forecast!{fc}4")
         c.font = HEADER_FONT
         c.fill = NAVY_FILL
         c.alignment = Alignment(horizontal="center", vertical="center")
@@ -1372,14 +1402,14 @@ def _build_dcf(
         prev_sales_col = latest_hist_col if i == 0 else cols_forecast[i - 1]
         curr_sales_col = cols_forecast[i]
         ac = get_column_letter(3 + i)
-        nwc_formulas.append(f"=(Forecast!{curr_sales_col}15-Forecast!{prev_sales_col}15)*Assumptions!{ac}13")
+        nwc_formulas.append(f"=(Forecast!{curr_sales_col}5-Forecast!{prev_sales_col}5)*Assumptions!{ac}13")
 
     fcff_rows = [
-        ("Operating Profit (EBIT)", "Link: Forecast EBIT", [f"=Forecast!{fc}20" for fc in cols_forecast], acct_fmt, True),
+        ("Operating Profit (EBIT)", "Link: Forecast EBIT", [f"=Forecast!{fc}10" for fc in cols_forecast], acct_fmt, True),
         ("(-) Cash Taxes on EBIT", "Formula: EBIT * Tax", [f"={cp}6*WACC!$C${wacc_tax_row}" for cp in cols_proj], acct_fmt, False),
         ("NOPAT (EBIT * (1 - T))", "Formula: EBIT - Tax", [f"={cp}6-{cp}7" for cp in cols_proj], acct_fmt, True),
-        ("(+) Depreciation & Amortization (D&A)", "Link: Forecast D&A", [f"=Forecast!{fc}19" for fc in cols_forecast], acct_fmt, False),
-        ("(-) Capital Expenditures (CapEx)", "Link: CapEx % Sales", [f"=Forecast!{fc}15*Assumptions!{get_column_letter(3+i)}12" for i, fc in enumerate(cols_forecast)], acct_fmt, False),
+        ("(+) Depreciation & Amortization (D&A)", "Link: Forecast D&A", [f"=Forecast!{fc}9" for fc in cols_forecast], acct_fmt, False),
+        ("(-) Capital Expenditures (CapEx)", "Link: CapEx % Sales", [f"=Forecast!{fc}5*Assumptions!{get_column_letter(3+i)}12" for i, fc in enumerate(cols_forecast)], acct_fmt, False),
         ("(-) Investment in Net Working Capital (dNWC)", "Formula: dSales * NWC%", nwc_formulas, acct_fmt, False),
         ("FREE CASH FLOW TO FIRM (FCFF)", "Formula: NOPAT+DA-CapEx-dNWC", [f"={cp}8+{cp}9-{cp}10-{cp}11" for cp in cols_proj], acct_fmt, True),
     ]
@@ -1649,9 +1679,9 @@ def _build_comps_val(
 
     r_rev, r_eb, r_pe = val_start + 1, val_start + 2, val_start + 3
     imp_rows = [
-        ("EV / Revenue Multiple Approach", f"=J{med_row}", f"='HistoricalFS'!{latest_hist_col}16", f'=IF(AND(ISNUMBER(B{r_rev}),ISNUMBER(C{r_rev})), B{r_rev}*C{r_rev}, "")', "='DCF'!C34", f'=IF(AND(ISNUMBER(D{r_rev}),ISNUMBER(E{r_rev}),ISNUMBER(\'Data Sheet\'!$B$9),\'Data Sheet\'!$B$9>0), (D{r_rev}-E{r_rev})/\'Data Sheet\'!$B$9, "")', f'=IF(AND(ISNUMBER(F{r_rev}),ISNUMBER(\'Data Sheet\'!$B$8),\'Data Sheet\'!$B$8>0), (F{r_rev}-\'Data Sheet\'!$B$8)/\'Data Sheet\'!$B$8, "")'),
-        ("EV / EBITDA Multiple Approach", f"=K{med_row}", f"='HistoricalFS'!{latest_hist_col}22", f'=IF(AND(ISNUMBER(B{r_eb}),ISNUMBER(C{r_eb})), B{r_eb}*C{r_eb}, "")', "='DCF'!C34", f'=IF(AND(ISNUMBER(D{r_eb}),ISNUMBER(E{r_eb}),ISNUMBER(\'Data Sheet\'!$B$9),\'Data Sheet\'!$B$9>0), (D{r_eb}-E{r_eb})/\'Data Sheet\'!$B$9, "")', f'=IF(AND(ISNUMBER(F{r_eb}),ISNUMBER(\'Data Sheet\'!$B$8),\'Data Sheet\'!$B$8>0), (F{r_eb}-\'Data Sheet\'!$B$8)/\'Data Sheet\'!$B$8, "")'),
-        ("P/E Ratio Multiple Approach", f"=L{med_row}", f"='HistoricalFS'!{latest_hist_col}32", None, None, f'=IF(AND(ISNUMBER(B{r_pe}),ISNUMBER(C{r_pe}),ISNUMBER(\'Data Sheet\'!$B$9),\'Data Sheet\'!$B$9>0), (B{r_pe}*C{r_pe})/\'Data Sheet\'!$B$9, "")', f'=IF(AND(ISNUMBER(F{r_pe}),ISNUMBER(\'Data Sheet\'!$B$8),\'Data Sheet\'!$B$8>0), (F{r_pe}-\'Data Sheet\'!$B$8)/\'Data Sheet\'!$B$8, "")'),
+        ("EV / Revenue Multiple Approach", f"=J{med_row}", f"='HistoricalFS'!{latest_hist_col}6", f'=IF(AND(ISNUMBER(B{r_rev}),ISNUMBER(C{r_rev})), B{r_rev}*C{r_rev}, "")', "='DCF'!C34", f'=IF(AND(ISNUMBER(D{r_rev}),ISNUMBER(E{r_rev}),ISNUMBER(\'Data Sheet\'!$B$9),\'Data Sheet\'!$B$9>0), (D{r_rev}-E{r_rev})/\'Data Sheet\'!$B$9, "")', f'=IF(AND(ISNUMBER(F{r_rev}),ISNUMBER(\'Data Sheet\'!$B$8),\'Data Sheet\'!$B$8>0), (F{r_rev}-\'Data Sheet\'!$B$8)/\'Data Sheet\'!$B$8, "")'),
+        ("EV / EBITDA Multiple Approach", f"=K{med_row}", f"='HistoricalFS'!{latest_hist_col}12", f'=IF(AND(ISNUMBER(B{r_eb}),ISNUMBER(C{r_eb})), B{r_eb}*C{r_eb}, "")', "='DCF'!C34", f'=IF(AND(ISNUMBER(D{r_eb}),ISNUMBER(E{r_eb}),ISNUMBER(\'Data Sheet\'!$B$9),\'Data Sheet\'!$B$9>0), (D{r_eb}-E{r_eb})/\'Data Sheet\'!$B$9, "")', f'=IF(AND(ISNUMBER(F{r_eb}),ISNUMBER(\'Data Sheet\'!$B$8),\'Data Sheet\'!$B$8>0), (F{r_eb}-\'Data Sheet\'!$B$8)/\'Data Sheet\'!$B$8, "")'),
+        ("P/E Ratio Multiple Approach", f"=L{med_row}", f"='HistoricalFS'!{latest_hist_col}22", None, None, f'=IF(AND(ISNUMBER(B{r_pe}),ISNUMBER(C{r_pe}),ISNUMBER(\'Data Sheet\'!$B$9),\'Data Sheet\'!$B$9>0), (B{r_pe}*C{r_pe})/\'Data Sheet\'!$B$9, "")', f'=IF(AND(ISNUMBER(F{r_pe}),ISNUMBER(\'Data Sheet\'!$B$8),\'Data Sheet\'!$B$8>0), (F{r_pe}-\'Data Sheet\'!$B$8)/\'Data Sheet\'!$B$8, "")'),
     ]
     for i, (lbl, mm, mt, mev, mnd, mpx, mup) in enumerate(imp_rows, start=1):
         rr = val_start + i
@@ -1809,6 +1839,22 @@ def _build_executive_summary(
         format_cell(ws.cell(row=idx, column=2), sc, '0.0"/100"', BLACK_FORMULA_BOLD if is_tot else BLACK_FORMULA_FONT, fill=HIGHLIGHT_FILL if is_tot else None, border=TOTAL_BORDER if is_tot else DATA_BORDER)
         ws.cell(row=idx, column=3, value=sanitize_text(desc)).font = MUTED_LABEL_FONT
 
+    # Pre-load Ownership so Quant Verdict Row 35 displays actual Promoter % instead of "Insiders N/A%"
+    own_data: Dict[str, Any] = {}
+    try:
+        own_data = get_company_ownership(clean_sym, db=db, company=company) or {}
+    except Exception as e:
+        logger.warning(f"Ownership summary note in Executive Summary: {e}")
+
+    shp = own_data.get("shareholding_pattern") or {}
+    has_sh = bool(shp.get("has_data"))
+    prom_v = _finite(shp.get("promoters_insiders_pct"))
+    inst_v = _finite(shp.get("institutions_pct"))
+    pub_v = _finite(shp.get("public_retail_pct"))
+    sh_src = shp.get("source") or "Exchange Filing"
+    sh_asof = shp.get("as_of") or "Latest"
+    insider_sig = (own_data.get("insider_summary") or {}).get("net_signal") or "Neutral"
+
     # Fix 7A: Section 4 — Quantitative Recommendation Verdict (Rows 29..35)
     ws.cell(row=29, column=1, value="4. QUANTITATIVE VERDICT & MODEL RATING").font = SECTION_LABEL_FONT
     rec_data: Dict[str, Any] = {}
@@ -1825,26 +1871,17 @@ def _build_executive_summary(
 
     rec_pillars = rec_data.get("pillars") or []
     for idx, rp in enumerate(rec_pillars[:5], start=31):
-        style_row_header(ws.cell(row=idx, column=1), f"  {rp.get('name', 'Pillar')} ({rp.get('weight_pct', '')}%)", is_indent=True)
+        p_name = rp.get("name", "Pillar")
+        style_row_header(ws.cell(row=idx, column=1), f"  {p_name} ({rp.get('weight_pct', '')}%)", is_indent=True)
         sc = _finite(rp.get("score"))
         format_cell(ws.cell(row=idx, column=2), round(sc, 1) if sc is not None else None, '0.0"/100"', BLACK_FORMULA_FONT)
-        ws.cell(row=idx, column=3, value=sanitize_text(rp.get("summary") or "")).font = MUTED_LABEL_FONT
+        summary_txt = rp.get("summary") or ""
+        if (rp.get("id") == "ownership" or "Ownership" in p_name) and prom_v is not None:
+            summary_txt = f"Promoters {prom_v:.1f}% | Signal: {insider_sig}"
+        ws.cell(row=idx, column=3, value=sanitize_text(summary_txt)).font = MUTED_LABEL_FONT
 
     # Fix 7B: Section 5 — Shareholding Pattern Summary (Rows 37..40)
     ws.cell(row=37, column=1, value="5. SHAREHOLDING PATTERN SUMMARY").font = SECTION_LABEL_FONT
-    own_data: Dict[str, Any] = {}
-    try:
-        own_data = get_company_ownership(clean_sym, db=db, company=company) or {}
-    except Exception as e:
-        logger.warning(f"Ownership summary note in Executive Summary: {e}")
-
-    shp = own_data.get("shareholding_pattern") or {}
-    has_sh = bool(shp.get("has_data"))
-    prom_v = _finite(shp.get("promoters_insiders_pct"))
-    inst_v = _finite(shp.get("institutions_pct"))
-    pub_v = _finite(shp.get("public_retail_pct"))
-    sh_src = shp.get("source") or "Exchange Filing"
-    sh_asof = shp.get("as_of") or "Latest"
 
     for rr, (lbl, val, note) in zip(
         [38, 39, 40],
@@ -1990,7 +2027,12 @@ def generate_financial_model_xlsx(
         ws.page_setup.fitToHeight = 0
         ws.sheet_properties.pageSetUpPr.fitToPage = True
 
+    # Pre-evaluate every formula in Python so Protected View / Drive / Mobile render cached <v> values immediately
+    cached_map = populate_cached_map(wb)
+    wb.calculation.calcMode = "auto"
+    wb.calculation.fullCalcOnLoad = True
+
     buf = io.BytesIO()
     wb.save(buf)
-    buf.seek(0)
-    return buf
+    patched_bytes = inject_cached_values_into_xlsx(buf.getvalue(), cached_map)
+    return io.BytesIO(patched_bytes)

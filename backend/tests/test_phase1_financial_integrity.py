@@ -567,7 +567,7 @@ def test_excel_model_formulas_and_references_evaluate_cleanly():
         r_iv = _dcf_row("INTRINSIC VALUE PER SHARE")
         r_px = _dcf_row("Current Market Share Price")
 
-        assert ws_dcf[f"C{r_ebit}"].value == "=Forecast!L20"
+        assert ws_dcf[f"C{r_ebit}"].value == "=Forecast!L10"
         assert ws_dcf[f"C{r_cash}"].value == "='Data Sheet'!K44"  # Latest FY2026 cash
         assert ws_dcf[f"C{r_debt}"].value == "='Data Sheet'!K36"  # Latest FY2026 debt
         assert ws_dcf[f"C{r_sh}"].value == "='Data Sheet'!$B$9"
@@ -575,11 +575,13 @@ def test_excel_model_formulas_and_references_evaluate_cleanly():
         assert wb["Executive Summary"]["B18"].value == "='Data Sheet'!$B$8"
         assert wb["Executive Summary"]["B6"].value == "='Data Sheet'!$B$9"
 
-        # Evaluate EVERY formula cell across all 11 tabs with zero errors
+        # Evaluate EVERY formula cell across all 11 tabs with zero errors + verify cached <v> tags
+        wb_cached = openpyxl.load_workbook(io.BytesIO(buf.getvalue()), data_only=True)
         ev = ExcelFormulaEvaluator(wb)
         eval_count = 0
         for sh_name in wb.sheetnames:
             ws = wb[sh_name]
+            ws_c = wb_cached[sh_name]
             for row in ws.iter_rows():
                 for cell in row:
                     if isinstance(cell.value, str) and not cell.value.startswith("="):
@@ -587,6 +589,8 @@ def test_excel_model_formulas_and_references_evaluate_cleanly():
                     if isinstance(cell.value, str) and cell.value.startswith("="):
                         res = ev.eval_cell(sh_name, cell.coordinate)
                         eval_count += 1
+                        if res is not None and res != "":
+                            assert ws_c[cell.coordinate].value is not None, f"Missing cached <v> at {sh_name}!{cell.coordinate}"
                         if isinstance(res, str):
                             for bad in ("Err:522", "Err:509", "Err:508", "#VALUE!", "#REF!", "#NAME?", "#DIV/0!", "#NUM!", "#N/A"):
                                 assert bad not in res, f"Formula error {bad} at {sh_name}!{cell.coordinate}: {cell.value}"
@@ -612,8 +616,9 @@ def test_excel_model_formulas_and_references_evaluate_cleanly():
         assert dcf_bear < iv_share < dcf_bull
         assert abs(dcf_base - iv_share) < 1e-3
 
-        # Verify Balance Check, Intrinsic Growth & Comps calculate cleanly
-        assert ev.eval_cell("HistoricalFS", "K57") == "OK"
+        # Verify Balance Check, Intrinsic Growth & Comps calculate cleanly (Row 4 header -> Row 47 Balance Check)
+        assert ev.eval_cell("HistoricalFS", "K47") == "OK"
+        assert wb_cached["HistoricalFS"]["K47"].value == "OK"
         assert ev.eval_cell("Intrinsic Growth", "F12") > 0
         comps_median_px = ev.eval_cell("Executive Summary", "B17")
         assert isinstance(comps_median_px, (int, float)) and comps_median_px > 0
@@ -623,7 +628,7 @@ def test_excel_model_formulas_and_references_evaluate_cleanly():
         mic_periods = db.query(FinancialPeriod).filter(FinancialPeriod.company_id == mic.id).order_by(FinancialPeriod.fiscal_year.asc()).all()
         wb_mic = openpyxl.load_workbook(generate_financial_model_xlsx(mic, mic_periods, db), data_only=False)
         ev_mic = ExcelFormulaEvaluator(wb_mic)
-        assert ev_mic.eval_cell("Forecast", "G15") > 0
+        assert ev_mic.eval_cell("Forecast", "G5") > 0
         ws_mic_dcf = wb_mic["DCF"]
         r_mic_iv = next(r for r in range(1, ws_mic_dcf.max_row + 1) if str(ws_mic_dcf.cell(row=r, column=1).value or "").startswith("INTRINSIC VALUE PER SHARE"))
         mic_iv = ev_mic.eval_cell("DCF", f"C{r_mic_iv}")
