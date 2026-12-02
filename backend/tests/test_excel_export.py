@@ -56,6 +56,7 @@ EXPECTED_TABS = [
     "WACC",
     "Intrinsic Growth",
     "DCF",
+    "Reverse DCF",
     "Comps_Val",
 ]
 
@@ -495,7 +496,7 @@ def _audit_workbook(content_bytes: bytes):
                         else:
                             assert c_val == res
     assert eval_count > 400
-    for f_sh in ("Executive Summary", "HistoricalFS", "Common Size", "Ratio Analysis", "Forecast", "WACC", "Intrinsic Growth", "DCF", "Comps_Val"):
+    for f_sh in ("Executive Summary", "HistoricalFS", "Common Size", "Ratio Analysis", "Forecast", "WACC", "Intrinsic Growth", "DCF", "Reverse DCF", "Comps_Val"):
         assert cached_by_sheet[f_sh] > 0, f"Sheet {f_sh} has 0 cached <v> values!"
         assert cached_by_sheet[f_sh] == expected_non_empty_by_sheet[f_sh]
 
@@ -657,30 +658,35 @@ def test_excel_export_asianpaint_and_infy_full_reconciliation():
             fy26_cr = ev_ap.eval_cell("Ratio Analysis", f"{fy26_col}{cr_row}")
             assert 1.5 <= fy26_cr <= 3.0, f"Unexpected FY26 Current Ratio: {fy26_cr}"
 
-            # DCF Row 11 uses incremental dNWC & Bear < Base < Bull
+            # DCF Row 20 uses incremental dNWC & Bear < Base < Bull on Rows 64..68
             ws_dcf = wb_ap["DCF"]
-            assert "(Forecast!" in str(ws_dcf["C11"].value) and "*Assumptions!" in str(ws_dcf["C11"].value)
-            dcf_bear = ev_ap.eval_cell("DCF", "C50")
-            dcf_base = ev_ap.eval_cell("DCF", "C37")
-            dcf_bull = ev_ap.eval_cell("DCF", "G46")
+            assert "(Forecast!" in str(ws_dcf["C20"].value) and "*Assumptions!" in str(ws_dcf["C20"].value)
+            dcf_bear = ev_ap.eval_cell("DCF", "C68")
+            dcf_base = ev_ap.eval_cell("DCF", "C49")
+            dcf_sens_base = ev_ap.eval_cell("DCF", "E66")
+            dcf_bull = ev_ap.eval_cell("DCF", "G64")
             assert dcf_bear < dcf_base < dcf_bull
+            assert abs(dcf_sens_base - dcf_base) < 0.05
             assert ev_ap.eval_cell("Executive Summary", "F7") == dcf_bear
             assert ev_ap.eval_cell("Executive Summary", "F8") == dcf_base
             assert ev_ap.eval_cell("Executive Summary", "F9") == dcf_bull
+            assert abs(ev_ap.eval_cell("DCF", "C34") - (ev_ap.eval_cell("DCF", "C7") + 8.5)) < 0.05
 
-            # WACC Peer Betas zero "N/A"
+            # WACC Peer Include 1/0, Blume Betas zero "N/A", single Target D/E
             ws_wacc = wb_ap["WACC"]
             for r in range(6, 20):
                 lbl_w = str(ws_wacc.cell(row=r, column=1).value or "")
                 if lbl_w.startswith("Peer Median"):
-                    med_beta = ev_ap.eval_cell("WACC", f"H{r}")
+                    med_beta = ev_ap.eval_cell("WACC", f"K{r}")
                     assert isinstance(med_beta, (int, float)) and med_beta > 0
                     break
-                if ws_wacc.cell(row=r, column=7).value is not None:
-                    assert ws_wacc.cell(row=r, column=7).value != "N/A"
-                    assert ws_wacc.cell(row=r, column=8).value != "N/A"
+                if ws_wacc.cell(row=r, column=9).value is not None:
+                    assert ws_wacc.cell(row=r, column=9).value != "N/A"
+                    assert ws_wacc.cell(row=r, column=10).value != "N/A"
+                    if "Grasim" in lbl_w or "Pidilite" in lbl_w:
+                        assert ws_wacc.cell(row=r, column=3).value == 0
 
-            # Peer table populates full company names, >80% metrics, & numeric QUARTILEs (no "N/A")
+            # Peer table populates full company names, Include flag, >80% metrics, & numeric QUARTILEs (no "N/A")
             ws_comps = wb_ap["Comps_Val"]
             peer_names = [ws_comps.cell(row=r, column=1).value for r in range(6, 9)]
             assert "Grasim Industries Limited" in peer_names
@@ -688,7 +694,7 @@ def test_excel_export_asianpaint_and_infy_full_reconciliation():
             non_empty_metrics = 0
             total_metric_cells = 0
             for r in range(6, 9):
-                for c_i in (3, 4, 11, 12, 13, 14, 15):  # Price, MCap, EV/EBITDA, P/E, P/B, ROE %, EBITDA Margin %
+                for c_i in (5, 7, 13, 14, 15, 16, 17):  # Price, MCap, EV/EBITDA, P/E, P/B, ROE %, EBITDA Margin %
                     total_metric_cells += 1
                     res = ev_ap.eval_cell("Comps_Val", f"{get_column_letter(c_i)}{r}")
                     assert res != "N/A"
@@ -696,13 +702,14 @@ def test_excel_export_asianpaint_and_infy_full_reconciliation():
                         non_empty_metrics += 1
             assert (non_empty_metrics / total_metric_cells) > 0.80
 
-            r_75 = next(r for r in range(6, ws_comps.max_row + 1) if ws_comps.cell(row=r, column=1).value == "75th Percentile")
-            r_25 = next(r for r in range(6, ws_comps.max_row + 1) if ws_comps.cell(row=r, column=1).value == "25th Percentile")
-            assert isinstance(ev_ap.eval_cell("Comps_Val", f"L{r_75}"), float)
-            assert isinstance(ev_ap.eval_cell("Comps_Val", f"L{r_25}"), float)
+            r_75 = next(r for r in range(6, ws_comps.max_row + 1) if str(ws_comps.cell(row=r, column=1).value or "").startswith("75th Percentile"))
+            r_25 = next(r for r in range(6, ws_comps.max_row + 1) if str(ws_comps.cell(row=r, column=1).value or "").startswith("25th Percentile"))
+            assert isinstance(ev_ap.eval_cell("Comps_Val", f"N{r_75}"), float)
+            assert isinstance(ev_ap.eval_cell("Comps_Val", f"N{r_25}"), float)
 
-            # Quant Verdict, Row 35 Promoter % summary & Shareholding Summary on Executive Summary
+            # Quant Verdict, Reverse DCF implied CAGR, Row 35 Promoter % summary & Shareholding Summary on Executive Summary
             ws_exec = wb_ap["Executive Summary"]
+            assert isinstance(ev_ap.eval_cell("Executive Summary", "B21"), float)
             assert ws_exec["A29"].value == "4. QUANTITATIVE VERDICT & MODEL RATING"
             assert isinstance(ws_exec["B30"].value, (int, float))
             assert "Promoters " in str(ws_exec["C35"].value) and "N/A%" not in str(ws_exec["C35"].value)
@@ -716,7 +723,7 @@ def test_excel_export_asianpaint_and_infy_full_reconciliation():
             wb_infy, ev_infy = _audit_workbook(r_infy.content)
             assert wb_infy["Data Sheet"]["B5"].value == "Infosys Limited"
             assert wb_infy["Data Sheet"]["B6"].value == "INFY.NS"
-            assert ev_infy.eval_cell("DCF", "C37") > 0
+            assert ev_infy.eval_cell("DCF", "C49") > 0
 
             # 3. Custom overrides via /export/xlsx alias
             r_ov = client.get("/api/companies/ASIANPAINT.NS/export/xlsx", params={
@@ -726,8 +733,167 @@ def test_excel_export_asianpaint_and_infy_full_reconciliation():
                 "projection_years": 8,
             })
             assert r_ov.status_code == 200
-            wb_ov, _ = _audit_workbook(r_ov.content)
+            wb_ov, ev_ov = _audit_workbook(r_ov.content)
             assert abs(wb_ov["Assumptions"]["C6"].value - 0.145) < 1e-4
+            assert abs(ev_ov.eval_cell("DCF", "E66") - ev_ov.eval_cell("DCF", "C49")) < 0.05
     finally:
         app.dependency_overrides.clear()
+        db.close()
+
+
+def test_phase1_berger_and_bank_excess_return_models(monkeypatch):
+    """Phase 1 v2 regressions: BERGEPAINT 10Y 3-phase / Reverse DCF / core peer exclusions + Bank Excess Return."""
+    from datetime import date as _date
+    from app.services.excel_exporter import generate_financial_model_xlsx
+
+    SessionLocal = _make_sqlite_db()
+    db = SessionLocal()
+    try:
+        berger = Company(
+            symbol="BERGEPAINT.NS",
+            ticker="BERGEPAINT.NS",
+            company_name="Berger Paints India Limited",
+            exchange="NSE",
+            sector="Basic Materials",
+            industry="Specialty Chemicals",
+            currency="INR",
+            last_synced_at=datetime.now(timezone.utc),
+            metadata_json={
+                "quote": {
+                    "current_price": 457.55,
+                    "shares_outstanding": 1_165_800_000,
+                    "market_cap": 53_341_180_000_000,
+                    "beta": 0.65,
+                }
+            },
+        )
+        db.add(berger)
+        hdfc = Company(
+            symbol="HDFCBANK.NS",
+            ticker="HDFCBANK.NS",
+            company_name="HDFC Bank Limited",
+            exchange="NSE",
+            sector="Financial Services",
+            industry="Banks - Regional",
+            currency="INR",
+            last_synced_at=datetime.now(timezone.utc),
+            metadata_json={
+                "quote": {
+                    "current_price": 850.0,
+                    "shares_outstanding": 7_650_000_000,
+                    "market_cap": 65_025_000_000_000,
+                    "beta": 1.05,
+                }
+            },
+        )
+        db.add(hdfc)
+        db.commit()
+        db.refresh(berger)
+        db.refresh(hdfc)
+
+        for yr in range(2022, 2027):
+            rev = 9000e7 * (1.07 ** (yr - 2022))
+            db.add(
+                FinancialPeriod(
+                    company_id=berger.id,
+                    fiscal_year=yr,
+                    fiscal_period=f"FY{yr}",
+                    statement_type="annual_combined",
+                    metrics_json={
+                        "revenue": rev,
+                        "cogs": rev * 0.60,
+                        "gross_profit": rev * 0.40,
+                        "operating_expenses": rev * 0.24,
+                        "ebitda": rev * 0.16,
+                        "depreciation": rev * 0.03,
+                        "ebit": rev * 0.13,
+                        "operating_income": rev * 0.13,
+                        "interest_expense": rev * 0.01,
+                        "pretax_income": rev * 0.13,
+                        "tax_expense": rev * 0.033,
+                        "net_income": rev * 0.097,
+                        "cash_and_equivalents": 500e7,
+                        "total_debt": 750e7,
+                        "current_assets": 3800e7,
+                        "current_liabilities": 1800e7,
+                        "total_assets": 7200e7,
+                        "total_liabilities": 2600e7,
+                        "total_equity": 4600e7,
+                        "operating_cash_flow": rev * 0.12,
+                        "capex": -rev * 0.04,
+                        "free_cash_flow": rev * 0.08,
+                        "eps": (rev * 0.097) / 1_165_800_000,
+                    },
+                )
+            )
+            b_rev = 150000e7 * (1.10 ** (yr - 2022))
+            db.add(
+                FinancialPeriod(
+                    company_id=hdfc.id,
+                    fiscal_year=yr,
+                    fiscal_period=f"FY{yr}",
+                    statement_type="annual_combined",
+                    metrics_json={
+                        "revenue": b_rev,
+                        "ebitda": b_rev * 0.35,
+                        "operating_income": b_rev * 0.34,
+                        "ebit": b_rev * 0.34,
+                        "pretax_income": b_rev * 0.34,
+                        "tax_expense": b_rev * 0.085,
+                        "net_income": b_rev * 0.255,
+                        "total_equity": 450000e7 * (1.12 ** (yr - 2022)),
+                        "total_assets": 3600000e7,
+                        "total_liabilities": 3150000e7,
+                        "cash_and_equivalents": 200000e7,
+                        "total_debt": 400000e7,
+                        "eps": (b_rev * 0.255) / 7_650_000_000,
+                    },
+                )
+            )
+        db.commit()
+
+        berger_peers = {
+            "peers": [
+                {"symbol": "AKZOINDIA.NS", "name": "Akzo Nobel India Limited", "price": 3200.0, "market_cap": 14500e7, "net_debt": -300e7, "revenue": 4000e7, "ebitda": 650e7, "ev_to_ebitda": 21.8, "pe_ratio": 34.0, "price_to_book": 9.5, "roe_pct": 28.0, "ebitda_margin_pct": 16.25, "beta": 0.55},
+                {"symbol": "KANSAINER.NS", "name": "Kansai Nerolac Paints Limited", "price": 265.0, "market_cap": 21400e7, "net_debt": -150e7, "revenue": 7800e7, "ebitda": 1050e7, "ev_to_ebitda": 20.2, "pe_ratio": 30.5, "price_to_book": 3.8, "roe_pct": 12.5, "ebitda_margin_pct": 13.46, "beta": 0.62},
+                {"symbol": "PIDILITIND.NS", "name": "Pidilite Industries Limited", "price": 2950.0, "market_cap": 150000e7, "net_debt": -1200e7, "revenue": 13000e7, "ebitda": 2900e7, "ev_to_ebitda": 51.3, "pe_ratio": 75.0, "price_to_book": 17.5, "roe_pct": 23.0, "ebitda_margin_pct": 22.31, "beta": 0.58},
+                {"symbol": "GRASIM.NS", "name": "Grasim Industries Limited", "price": 2500.0, "market_cap": 170000e7, "net_debt": 80000e7, "revenue": 140000e7, "ebitda": 21000e7, "ev_to_ebitda": 11.9, "pe_ratio": 28.0, "price_to_book": 1.9, "roe_pct": 7.0, "ebitda_margin_pct": 15.0, "beta": 1.15},
+            ]
+        }
+        bank_peers = {
+            "peers": [
+                {"symbol": "ICICIBANK.NS", "name": "ICICI Bank Limited", "price": 1250.0, "market_cap": 880000e7, "revenue": 180000e7, "pe_ratio": 19.5, "price_to_book": 3.1, "roe_pct": 17.5, "beta": 1.02},
+                {"symbol": "KOTAKBANK.NS", "name": "Kotak Mahindra Bank Limited", "price": 1850.0, "market_cap": 368000e7, "revenue": 85000e7, "pe_ratio": 20.1, "price_to_book": 2.8, "roe_pct": 14.5, "beta": 0.96},
+            ]
+        }
+
+        monkeypatch.setattr("app.services.excel_exporter.get_sector_peers", lambda sym, _db: berger_peers if sym == "BERGEPAINT.NS" else bank_peers)
+        monkeypatch.setattr("app.services.excel_exporter.calculate_risk_intelligence", lambda company, periods, skip_ai=True: {"overall_score": 78, "risk_level": "Low", "pillars": {}})
+        monkeypatch.setattr("app.services.excel_exporter.get_company_ownership", lambda sym, db=None, company=None: {"shareholding_pattern": {"has_data": True, "promoters_insiders_pct": 75.0, "institutions_pct": 18.0, "public_retail_pct": 7.0}})
+        monkeypatch.setattr("app.services.excel_exporter.calculate_recommendation", lambda company, periods, db=None, include_live_ownership=False: {"verdict": "HOLD", "composite_score": 68, "pillars": []})
+
+        b_periods = db.query(FinancialPeriod).filter(FinancialPeriod.company_id == berger.id).order_by(FinancialPeriod.fiscal_year.asc()).all()
+        buf_10y = generate_financial_model_xlsx(berger, b_periods, db, projection_years=10, valuation_date_override=_date(2026, 4, 1))
+        wb_b, ev_b = _audit_workbook(buf_10y.getvalue())
+        assert abs(ev_b.eval_cell("DCF", "C7") - 1.0) < 0.01  # Full-year stub from Apr 1 -> Mar 31
+        assert abs(ev_b.eval_cell("DCF", "C34") - 9.5) < 0.01  # Mid-year N-0.5 on 10Y horizon!
+        assert abs(ev_b.eval_cell("DCF", "E66") - ev_b.eval_cell("DCF", "C49")) < 0.05
+        assert ev_b.eval_cell("WACC", "C8") == 0  # PIDILITIND excluded by default
+        assert ev_b.eval_cell("WACC", "C9") == 0  # GRASIM excluded by default
+        assert ev_b.eval_cell("DCF", "C55") < 0.70  # 10Y horizon drops TV share well below 5Y
+
+        # 5Y horizon with Apr 1 val date must discount TV at N-0.5 = 4.5 (Acceptance Test 1 parity)
+        buf_5y = generate_financial_model_xlsx(berger, b_periods, db, projection_years=5, valuation_date_override=_date(2026, 4, 1))
+        _, ev_5y = _audit_workbook(buf_5y.getvalue())
+        assert abs(ev_5y.eval_cell("DCF", "C34") - 4.5) < 0.01
+
+        # Bank Excess Return + P/B-ROE model for HDFCBANK.NS
+        h_periods = db.query(FinancialPeriod).filter(FinancialPeriod.company_id == hdfc.id).order_by(FinancialPeriod.fiscal_year.asc()).all()
+        buf_bank = generate_financial_model_xlsx(hdfc, h_periods, db)
+        wb_h, ev_h = _audit_workbook(buf_bank.getvalue())
+        assert "EXCESS RETURN" in str(wb_h["DCF"]["A14"].value)
+        assert ev_h.eval_cell("DCF", "C49") > 0
+        assert abs(ev_h.eval_cell("DCF", "E66") - ev_h.eval_cell("DCF", "C49")) < 0.05
+        assert wb_h["Executive Summary"]["B10"].value == "Bank Excess Return + P/B-ROE"
+    finally:
         db.close()

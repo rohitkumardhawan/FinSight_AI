@@ -1398,13 +1398,13 @@ def export_company_financial_model_xlsx(
     fcf_growth: Optional[float] = Query(None, description="Projected annual FCF growth rate override (e.g. 0.10 or 10.0)"),
     wacc: Optional[float] = Query(None, description="WACC override (e.g. 0.115 or 11.5)"),
     terminal_growth: Optional[float] = Query(None, description="Terminal growth rate override (e.g. 0.04 or 4.0)"),
-    projection_years: Optional[int] = Query(5, ge=5, le=10, description="Projection horizon in years (5 to 10)"),
+    projection_years: Optional[int] = Query(10, ge=5, le=10, description="Projection horizon in years (5 to 10)"),
     db: Session = Depends(get_db)
 ):
     """
-    Exports a 4-sheet publication-grade institutional financial model (.xlsx)
-    with live Excel formulas for 3-statement financials, DCF projection schedule,
-    equity bridge, and 5x5 sensitivity matrix.
+    Exports a publication-grade institutional financial model (.xlsx)
+    with live Excel formulas for 3-statement financials, 10Y DCF / Bank Excess Return
+    valuation, Reverse DCF sensitivity, and WACC/Comps peer benchmarking.
     Rate-limited to 10/min. Streams application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.
     """
     company, periods = _resolve_company_and_periods(symbol, db, auto_backfill=True)
@@ -1415,7 +1415,7 @@ def export_company_financial_model_xlsx(
         fcf_growth=fcf_growth,
         wacc=wacc,
         terminal_growth=terminal_growth,
-        projection_years=projection_years or 5
+        projection_years=projection_years or 10
     )
     clean_sym = company.symbol or symbol
     filename = f"FinSight_{clean_sym}_Financial_Model.xlsx"
@@ -1438,10 +1438,10 @@ def export_company_financial_model_excel_alias(
     fcf_growth: Optional[float] = Query(None, description="Projected annual FCF growth rate override (e.g. 0.10 or 10.0)"),
     wacc: Optional[float] = Query(None, description="WACC override (e.g. 0.115 or 11.5)"),
     terminal_growth: Optional[float] = Query(None, description="Terminal growth rate override (e.g. 0.04 or 4.0)"),
-    projection_years: Optional[int] = Query(5, ge=5, le=10, description="Projection horizon in years (5 to 10)"),
+    projection_years: Optional[int] = Query(10, ge=5, le=10, description="Projection horizon in years (5 to 10)"),
     db: Session = Depends(get_db)
 ):
-    """Alias for /export/xlsx exporting 11-tab Wall Street Financial Model (.xlsx)."""
+    """Alias for /export/xlsx exporting institutional Wall Street Financial Model (.xlsx)."""
     return export_company_financial_model_xlsx(
         request=request,
         symbol=symbol,

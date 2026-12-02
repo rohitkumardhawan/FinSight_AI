@@ -300,6 +300,47 @@ def resolve_peer_subgroup(
     return None
 
 
+def classify_peer_inclusion(
+    target_symbol: Optional[str],
+    peer_symbol: Optional[str],
+    peer_debt: Optional[float] = None,
+    peer_mcap: Optional[float] = None,
+    target_debt: Optional[float] = None,
+    target_mcap: Optional[float] = None,
+) -> tuple[int, str]:
+    """
+    Classifies whether a sector peer should be included (1) or excluded (0) in default
+    WACC/Comps medians & quartiles, with an explicit transparent rationale.
+    """
+    t_root = strip_exchange_suffix(target_symbol)
+    p_root = strip_exchange_suffix(peer_symbol)
+
+    paint_core = {"ASIANPAINT", "BERGEPAINT", "KANSAINER", "INDIGOPNTS", "AKZOINDIA"}
+    conglomerate_roots = {"GRASIM", "RELIANCE", "ADANIENT", "ITC", "LT"}
+
+    if t_root in paint_core:
+        if p_root == "GRASIM":
+            return 0, "Excluded default: diversified conglomerate w/ financial services & cement"
+        if p_root == "PIDILITIND":
+            return 0, "Excluded default: adjacent adhesives / construction chemicals monopoly"
+        if p_root in paint_core:
+            return 1, "Core pure-play paints peer"
+
+    if p_root in conglomerate_roots and t_root not in conglomerate_roots:
+        return 0, "Excluded default: diversified conglomerate skews leverage/multiples"
+
+    if (
+        peer_debt is not None and peer_mcap and peer_mcap > 0
+        and target_mcap and target_mcap > 0
+    ):
+        p_de = peer_debt / peer_mcap
+        t_de = (target_debt or 0.0) / target_mcap
+        if p_de > 0.75 and t_de < 0.25:
+            return 0, "Excluded default: outlier conglomerate leverage (D/MCap > 75%)"
+
+    return 1, "Core sector peer"
+
+
 def get_flagship_peers_for(
     symbol: Optional[str],
     sector: Optional[str] = None,

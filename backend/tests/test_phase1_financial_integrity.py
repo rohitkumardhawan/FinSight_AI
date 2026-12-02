@@ -45,6 +45,7 @@ from app.main import app
 from app.models.company import Company
 from app.models.dataset import FinancialPeriod
 from app.services.excel_exporter import generate_financial_model_xlsx
+from app.services.excel_formula_cache import WorkbookFormulaEvaluator
 from app.services.ownership_engine import _OWNERSHIP_CACHE
 from app.services.peer_engine import _PEER_PAYLOAD_CACHE
 from app.services.recommendation_engine import _RECOMMENDATION_CACHE, calculate_recommendation
@@ -54,236 +55,7 @@ from app.services.report_generator import generate_pdf_report, get_report_previe
 # -----------------------------------------------------------------------------
 # Pure-Python Recursive Excel Formula Evaluator for Workbook Verification
 # -----------------------------------------------------------------------------
-class ExcelFormulaEvaluator:
-    def __init__(self, wb: openpyxl.Workbook):
-        self.wb = wb
-        self.cache: Dict[tuple[str, str], Any] = {}
-        self.visiting: set[tuple[str, str]] = set()
-
-    def eval_cell(self, sheet: str, coord: str) -> Any:
-        coord_clean = coord.replace("$", "").upper()
-        key = (sheet, coord_clean)
-        if key in self.cache:
-            return self.cache[key]
-        if key in self.visiting:
-            raise ValueError(f"Circular reference detected at {sheet}!{coord_clean}")
-        self.visiting.add(key)
-        try:
-            ws = self.wb[sheet]
-            val = ws[coord_clean].value
-            if isinstance(val, str) and val.startswith("="):
-                res = self._eval_expr(val[1:].strip(), sheet)
-            else:
-                res = val
-            self.cache[key] = res
-            return res
-        finally:
-            self.visiting.discard(key)
-
-    def _expand_range(self, rng_expr: str, default_sheet: str) -> List[Any]:
-        if "!" in rng_expr:
-            sh, ref = rng_expr.split("!", 1)
-            sh = sh.strip("'")
-        else:
-            sh, ref = default_sheet, rng_expr
-        start_c, end_c = ref.replace("$", "").split(":")
-        m1 = re.match(r"([A-Z]+)(\d+)", start_c)
-        m2 = re.match(r"([A-Z]+)(\d+)", end_c)
-        c1, r1 = column_index_from_string(m1.group(1)), int(m1.group(2))
-        c2, r2 = column_index_from_string(m2.group(1)), int(m2.group(2))
-        vals = []
-        for r in range(r1, r2 + 1):
-            for c in range(c1, c2 + 1):
-                vals.append(self.eval_cell(sh, f"{get_column_letter(c)}{r}"))
-        return vals
-
-    def _split_args(self, args_str: str) -> List[str]:
-        parts, cur, depth, in_q = [], [], 0, False
-        for ch in args_str:
-            if ch == '"':
-                in_q = not in_q
-                cur.append(ch)
-            elif not in_q:
-                if ch == "(":
-                    depth += 1
-                    cur.append(ch)
-                elif ch == ")":
-                    depth -= 1
-                    cur.append(ch)
-                elif ch == "," and depth == 0:
-                    parts.append("".join(cur).strip())
-                    cur = []
-                else:
-                    cur.append(ch)
-            else:
-                cur.append(ch)
-        if cur:
-            parts.append("".join(cur).strip())
-        return parts
-
-    def _to_num(self, v: Any) -> float:
-        if isinstance(v, bool):
-            return 1.0 if v else 0.0
-        if isinstance(v, (int, float)):
-            return float(v)
-        raise ValueError(f"#VALUE! cannot coerce {v!r} to number")
-
-    def _eval_expr(self, expr: str, sheet: str) -> Any:
-        # Handle string literal
-        if expr.startswith('"') and expr.endswith('"') and expr.count('"') == 2:
-            return expr[1:-1]
-
-        # Iteratively resolve innermost or top-level function calls
-        def _eval_func(name: str, raw_args: str) -> Any:
-            args = self._split_args(raw_args)
-            name_u = name.upper()
-            if name_u == "IF":
-                cond = self._eval_expr(args[0], sheet)
-                return self._eval_expr(args[1], sheet) if cond else (self._eval_expr(args[2], sheet) if len(args) > 2 else False)
-            if name_u == "AND":
-                return all(bool(self._eval_expr(a, sheet)) for a in args)
-            if name_u == "ISNUMBER":
-                arg_clean = args[0].strip()
-                m_xr = re.fullmatch(r"('[^']+'|[A-Za-z0-9_]+)!(\$?[A-Z]{1,3}\$?\d+)", arg_clean)
-                m_lc = re.fullmatch(r"\$?[A-Z]{1,3}\$?\d+", arg_clean)
-                if m_xr:
-                    v = self.eval_cell(m_xr.group(1).strip("'"), m_xr.group(2))
-                elif m_lc:
-                    v = self.eval_cell(sheet, arg_clean)
-                else:
-                    v = self._eval_expr(arg_clean, sheet)
-                return isinstance(v, (int, float)) and not isinstance(v, bool)
-            if name_u == "IFERROR":
-                try:
-                    return self._eval_expr(args[0], sheet)
-                except Exception:
-                    return self._eval_expr(args[1], sheet)
-            if name_u == "ABS":
-                return abs(self._to_num(self._eval_expr(args[0], sheet)))
-            if name_u == "SUM":
-                total = 0.0
-                for a in args:
-                    vals = self._expand_range(a, sheet) if ":" in a else [self._eval_expr(a, sheet)]
-                    for v in vals:
-                        if isinstance(v, (int, float)) and not isinstance(v, bool):
-                            total += float(v)
-                return total
-            if name_u in ("MEDIAN", "MIN", "MAX", "AVERAGE", "PERCENTILE.INC", "QUARTILE"):
-                nums = []
-                target = self._expand_range(args[0], sheet) if ":" in args[0] else [self._eval_expr(a, sheet) for a in args]
-                for v in target:
-                    if isinstance(v, (int, float)) and not isinstance(v, bool):
-                        nums.append(float(v))
-                if not nums:
-                    raise ValueError("#NUM! empty numeric sequence")
-                nums.sort()
-                if name_u == "MEDIAN":
-                    return statistics.median(nums)
-                if name_u == "MIN":
-                    return min(nums)
-                if name_u == "MAX":
-                    return max(nums)
-                if name_u == "AVERAGE":
-                    return sum(nums) / len(nums)
-                k = float(self._eval_expr(args[1], sheet))
-                if name_u == "QUARTILE":
-                    k = k / 4.0
-                pos = k * (len(nums) - 1)
-                lo = int(math.floor(pos))
-                hi = int(math.ceil(pos))
-                return nums[lo] + (nums[hi] - nums[lo]) * (pos - lo)
-            if name_u == "AVERAGEIF":
-                vals = self._expand_range(args[0], sheet)
-                crit = str(self._eval_expr(args[1], sheet))
-                nums = [float(v) for v in vals if isinstance(v, (int, float)) and not isinstance(v, bool) and (crit != "<>0" or v != 0)]
-                if not nums:
-                    raise ValueError("#DIV/0!")
-                return sum(nums) / len(nums)
-            raise ValueError(f"#NAME? unsupported function {name}")
-
-        # Walk string and resolve top-level or nested functions cleanly
-        s = expr.replace("^", "**")
-        # Evaluate top-level function expressions if the whole expression is FUNC(...)
-        m_top = re.match(r"^([A-Z][A-Z0-9_.]*)\((.*)\)$", s, flags=re.IGNORECASE | re.DOTALL)
-        if m_top:
-            # verify paren matching spans to end
-            depth, matched_end = 0, -1
-            in_q = False
-            start_p = m_top.start(2) - 1
-            for idx in range(start_p, len(s)):
-                if s[idx] == '"':
-                    in_q = not in_q
-                elif not in_q:
-                    if s[idx] == "(":
-                        depth += 1
-                    elif s[idx] == ")":
-                        depth -= 1
-                        if depth == 0:
-                            matched_end = idx
-                            break
-            if matched_end == len(s) - 1:
-                return _eval_func(m_top.group(1), m_top.group(2))
-
-        # Replace inline function calls bottom-up
-        func_pat = re.compile(r"([A-Z][A-Z0-9_.]*)\(([^()]*)\)", flags=re.IGNORECASE)
-        while True:
-            m = func_pat.search(s)
-            if not m:
-                break
-            val = _eval_func(m.group(1), m.group(2))
-            rep = f'"{val}"' if isinstance(val, str) else repr(val)
-            s = s[: m.start()] + rep + s[m.end() :]
-
-        # Replace cross-sheet refs ('Sheet Name'!$B$8 or Sheet!$C$11)
-        def _repl_xref(m):
-            sh = m.group(1).strip("'")
-            ref = m.group(2)
-            v = self.eval_cell(sh, ref)
-            return f'"{v}"' if isinstance(v, str) else (repr(float(v)) if v is not None else "0.0")
-
-        s = re.sub(r"('[^']+'|[A-Za-z0-9_]+)!(\$?[A-Z]{1,3}\$?\d+)", _repl_xref, s)
-
-        # Replace same-sheet cell refs ($C$36, B8, etc.), ignoring text inside double quotes
-        def _repl_local(m):
-            full = m.group(0)
-            if full.startswith('"'):
-                return full
-            v = self.eval_cell(sheet, full)
-            return f'"{v}"' if isinstance(v, str) else (repr(float(v)) if v is not None else "0.0")
-
-        s = re.sub(r'"[^"]*"|\$?[A-Z]{1,3}\$?\d+\b', _repl_local, s)
-
-        # Replace Excel comparison operators outside quotes cleanly
-        def _conv_ops(code: str) -> str:
-            out, in_q = [], False
-            i = 0
-            while i < len(code):
-                ch = code[i]
-                if ch == '"':
-                    in_q = not in_q
-                    out.append(ch)
-                    i += 1
-                elif not in_q and code[i : i + 2] == "<>":
-                    out.append("!=")
-                    i += 2
-                elif not in_q and ch == "=" and (i == 0 or code[i - 1] not in "<>!"):
-                    out.append("==")
-                    i += 1
-                else:
-                    out.append(ch)
-                    i += 1
-            return "".join(out)
-
-        s_py = _conv_ops(s)
-        try:
-            res = eval(s_py, {"__builtins__": {}}, {})
-            if isinstance(res, float) and (math.isnan(res) or math.isinf(res)):
-                raise ValueError("#NUM! NaN/Inf")
-            return res
-        except ZeroDivisionError:
-            raise ValueError("#DIV/0!")
-        except TypeError as te:
-            raise ValueError(f"#VALUE! {te} in {expr!r} -> {s_py!r}")
+ExcelFormulaEvaluator = WorkbookFormulaEvaluator
 
 
 # -----------------------------------------------------------------------------
@@ -542,6 +314,7 @@ def test_excel_model_formulas_and_references_evaluate_cleanly():
             "WACC",
             "Intrinsic Growth",
             "DCF",
+            "Reverse DCF",
             "Comps_Val",
         ]
         for nm in ("SharePrice", "DilutedSharesCr", "MarketCapCr", "LatestCash", "LatestDebt", "FinalWACC", "DCFIntrinsicValue"):
@@ -552,16 +325,17 @@ def test_excel_model_formulas_and_references_evaluate_cleanly():
         assert abs(wb["Data Sheet"]["B9"].value - 95.92) < 0.05
         assert abs(wb["Data Sheet"]["B8"].value - 2350.0) < 0.01
 
-        # 9 historical periods -> C..K on Data Sheet / HistoricalFS / Forecast, Forecast projects in L..P!
+        # 9 historical periods -> C..K on Data Sheet / HistoricalFS / Forecast, Forecast projects 10Y in L..U!
         ws_dcf = wb["DCF"]
         def _dcf_row(prefix: str) -> int:
             return next(r for r in range(1, ws_dcf.max_row + 1) if str(ws_dcf.cell(row=r, column=1).value or "").startswith(prefix))
 
         r_ebit = _dcf_row("Operating Profit (EBIT)")
         r_ev = _dcf_row("ENTERPRISE VALUE")
-        r_cash = _dcf_row("(+) Cash & Cash Equivalents")
-        r_debt = _dcf_row("(-) Total Debt")
-        r_nd = _dcf_row("(-) Net Debt")
+        r_cash = _dcf_row("(+) Cash & Bank Balances")
+        r_inv = _dcf_row("(+) Non-Operating Investments")
+        r_debt = _dcf_row("(-) Borrowings / Total Debt")
+        r_nci = _dcf_row("(-) Non-Controlling Interest")
         r_eq = _dcf_row("IMPLIED EQUITY VALUE")
         r_sh = _dcf_row("Diluted Shares Outstanding")
         r_iv = _dcf_row("INTRINSIC VALUE PER SHARE")
@@ -572,10 +346,10 @@ def test_excel_model_formulas_and_references_evaluate_cleanly():
         assert ws_dcf[f"C{r_debt}"].value == "='Data Sheet'!K36"  # Latest FY2026 debt
         assert ws_dcf[f"C{r_sh}"].value == "='Data Sheet'!$B$9"
         assert ws_dcf[f"C{r_px}"].value == "='Data Sheet'!$B$8"
-        assert wb["Executive Summary"]["B18"].value == "='Data Sheet'!$B$8"
+        assert wb["Executive Summary"]["B5"].value == "='Data Sheet'!$B$8"
         assert wb["Executive Summary"]["B6"].value == "='Data Sheet'!$B$9"
 
-        # Evaluate EVERY formula cell across all 11 tabs with zero errors + verify cached <v> tags
+        # Evaluate EVERY formula cell across all 12 tabs with zero errors + verify cached <v> tags
         wb_cached = openpyxl.load_workbook(io.BytesIO(buf.getvalue()), data_only=True)
         ev = ExcelFormulaEvaluator(wb)
         eval_count = 0
@@ -596,34 +370,38 @@ def test_excel_model_formulas_and_references_evaluate_cleanly():
                                 assert bad not in res, f"Formula error {bad} at {sh_name}!{cell.coordinate}: {cell.value}"
         assert eval_count > 400
 
-        # Independently verify DCF Equity Bridge math inside Excel
+        # Independently verify DCF Full-Claims Equity Bridge math inside Excel
         ev_val = ev.eval_cell("DCF", f"C{r_ev}")
-        cash_val = ev.eval_cell("DCF", f"C{r_cash}")
-        debt_val = ev.eval_cell("DCF", f"C{r_debt}")
-        net_debt = ev.eval_cell("DCF", f"C{r_nd}")
+        cash_val = ev.eval_cell("DCF", f"C{r_cash}") or 0.0
+        inv_val = ev.eval_cell("DCF", f"C{r_inv}")
+        inv_num = inv_val if isinstance(inv_val, (int, float)) else 0.0
+        debt_val = ev.eval_cell("DCF", f"C{r_debt}") or 0.0
+        nci_val = ev.eval_cell("DCF", f"C{r_nci}")
+        nci_num = nci_val if isinstance(nci_val, (int, float)) else 0.0
         eq_val = ev.eval_cell("DCF", f"C{r_eq}")
         shares_val = ev.eval_cell("DCF", f"C{r_sh}")
         iv_share = ev.eval_cell("DCF", f"C{r_iv}")
-        assert abs(net_debt - (debt_val - cash_val)) < 1e-6
-        assert abs(eq_val - (ev_val - net_debt)) < 1e-6
+        assert abs(eq_val - (ev_val + cash_val + inv_num - debt_val - nci_num)) < 1e-6
         assert abs(iv_share - (eq_val / shares_val)) < 1e-6
         assert iv_share > 0
 
-        # Bear < Base < Bull on DCF Sensitivity corners
-        dcf_bear = ev.eval_cell("DCF", "C50")
-        dcf_base = ev.eval_cell("DCF", "E48")
-        dcf_bull = ev.eval_cell("DCF", "G46")
+        # Bear < Base < Bull on DCF Sensitivity corners (rows 64..68)
+        dcf_bear = ev.eval_cell("DCF", "C68")
+        dcf_base = ev.eval_cell("DCF", "E66")
+        dcf_bull = ev.eval_cell("DCF", "G64")
         assert dcf_bear < iv_share < dcf_bull
         assert abs(dcf_base - iv_share) < 1e-3
 
-        # Verify Balance Check, Intrinsic Growth & Comps calculate cleanly (Row 4 header -> Row 47 Balance Check)
+        # Verify Balance Check, Intrinsic Growth, Reverse DCF & Comps calculate cleanly (Row 4 header -> Row 47 Balance Check)
         assert ev.eval_cell("HistoricalFS", "K47") == "OK"
         assert wb_cached["HistoricalFS"]["K47"].value == "OK"
         assert ev.eval_cell("Intrinsic Growth", "F12") > 0
+        rev_dcf_cagr = ev.eval_cell("Reverse DCF", "C5")
+        assert isinstance(rev_dcf_cagr, (int, float))
         comps_median_px = ev.eval_cell("Executive Summary", "B17")
         assert isinstance(comps_median_px, (int, float)) and comps_median_px > 0
 
-        # Verify small-cap (4 years -> C..F, forecasts G..K) projects cleanly and DCF bridge evaluates numerically
+        # Verify small-cap (4 years -> C..F, forecasts G..P) projects cleanly and DCF bridge evaluates numerically
         mic = companies["20MICRONS"]
         mic_periods = db.query(FinancialPeriod).filter(FinancialPeriod.company_id == mic.id).order_by(FinancialPeriod.fiscal_year.asc()).all()
         wb_mic = openpyxl.load_workbook(generate_financial_model_xlsx(mic, mic_periods, db), data_only=False)
@@ -676,7 +454,8 @@ def test_excel_unavailable_peers_show_na_instead_of_fake_numbers(monkeypatch):
         assert ws_comps["C6"].value is None
         # Evaluate entire workbook ensuring blanks propagate cleanly without #VALUE!/#DIV/0!
         ev = ExcelFormulaEvaluator(wb)
-        assert ev.eval_cell("Comps_Val", "J10") == ""
+        assert ev.eval_cell("Comps_Val", "L10") == ""
+        assert ev.eval_cell("Comps_Val", "M10") == ""
         assert ev.eval_cell("Executive Summary", "B17") == ""
     finally:
         db.close()
