@@ -52,7 +52,10 @@ EXPECTED_TABS = [
     "Common Size",
     "Ratio Analysis",
     "Assumptions",
+    "Schedules",
     "Forecast",
+    "BS_Forecast",
+    "CF_Forecast",
     "WACC",
     "Intrinsic Growth",
     "DCF",
@@ -451,12 +454,13 @@ def _audit_workbook(content_bytes: bytes):
     for s in EXPECTED_TABS:
         assert s in wb.sheetnames, f"Missing institutional sheet: {s}"
 
-    # Verify first data header row on HistoricalFS, Common Size, Ratio Analysis, and Forecast is Row 4 (not Row 14)
-    for top_sh in ("HistoricalFS", "Common Size", "Ratio Analysis", "Forecast"):
+    # Verify first data header row on HistoricalFS, Common Size, Ratio Analysis, Schedules, Forecast, BS_Forecast, CF_Forecast is Row 4
+    for top_sh in ("HistoricalFS", "Common Size", "Ratio Analysis", "Schedules", "Forecast", "BS_Forecast", "CF_Forecast"):
         ws_top = wb[top_sh]
         assert ws_top["A4"].value is not None, f"{top_sh}!A4 header missing"
         assert ws_top["A3"].value is None and ws_top["C3"].value is None, f"{top_sh} Row 3 must remain empty spacer"
-        assert ws_top.freeze_panes == "C5", f"{top_sh} freeze_panes should be C5, got {ws_top.freeze_panes}"
+        exp_freeze = "D5" if top_sh in ("Schedules", "BS_Forecast", "CF_Forecast") else "C5"
+        assert ws_top.freeze_panes == exp_freeze, f"{top_sh} freeze_panes should be {exp_freeze}, got {ws_top.freeze_panes}"
 
     # Assert NO plain-text label/note starts with '=' and no cell contains error strings
     for sh_name in wb.sheetnames:
@@ -496,7 +500,7 @@ def _audit_workbook(content_bytes: bytes):
                         else:
                             assert c_val == res
     assert eval_count > 400
-    for f_sh in ("Executive Summary", "HistoricalFS", "Common Size", "Ratio Analysis", "Forecast", "WACC", "Intrinsic Growth", "DCF", "Reverse DCF", "Comps_Val"):
+    for f_sh in ("Executive Summary", "HistoricalFS", "Common Size", "Ratio Analysis", "Schedules", "Forecast", "BS_Forecast", "CF_Forecast", "WACC", "Intrinsic Growth", "DCF", "Reverse DCF", "Comps_Val"):
         assert cached_by_sheet[f_sh] > 0, f"Sheet {f_sh} has 0 cached <v> values!"
         assert cached_by_sheet[f_sh] == expected_non_empty_by_sheet[f_sh]
 
@@ -658,9 +662,9 @@ def test_excel_export_asianpaint_and_infy_full_reconciliation():
             fy26_cr = ev_ap.eval_cell("Ratio Analysis", f"{fy26_col}{cr_row}")
             assert 1.5 <= fy26_cr <= 3.0, f"Unexpected FY26 Current Ratio: {fy26_cr}"
 
-            # DCF Row 20 uses incremental dNWC & Bear < Base < Bull on Rows 64..68
+            # DCF Row 20 links to Schedules Days-based dNWC & Bear < Base < Bull on Rows 64..68
             ws_dcf = wb_ap["DCF"]
-            assert "(Forecast!" in str(ws_dcf["C20"].value) and "*Assumptions!" in str(ws_dcf["C20"].value)
+            assert "=Schedules!" in str(ws_dcf["C20"].value)
             dcf_bear = ev_ap.eval_cell("DCF", "C68")
             dcf_base = ev_ap.eval_cell("DCF", "C49")
             dcf_sens_base = ev_ap.eval_cell("DCF", "E66")
@@ -671,6 +675,14 @@ def test_excel_export_asianpaint_and_infy_full_reconciliation():
             assert ev_ap.eval_cell("Executive Summary", "F8") == dcf_base
             assert ev_ap.eval_cell("Executive Summary", "F9") == dcf_bull
             assert abs(ev_ap.eval_cell("DCF", "C34") - (ev_ap.eval_cell("DCF", "C7") + 8.5)) < 0.05
+
+            # Phase 2 Acceptance checks: Blended CAGRs, Schedules D&A/Debt/WC, BS_Forecast Balance Check = 0 & Comparable Yrs
+            assert isinstance(ev_ap.eval_cell("Assumptions", "B22"), float)
+            for b_col_i in range(3, 14):  # FY26 Base + 10Y Forecast C..M
+                b_cl = get_column_letter(b_col_i)
+                assert abs(ev_ap.eval_cell("BS_Forecast", f"{b_cl}24")) < 0.05
+                assert ev_ap.eval_cell("BS_Forecast", f"{b_cl}25") == "OK"
+            assert ev_ap.eval_cell("Intrinsic Growth", "I12") >= 4  # Excludes pre-FY20 non-comparable years without COGS/DA
 
             # WACC Peer Include 1/0, Blume Betas zero "N/A", single Target D/E
             ws_wacc = wb_ap["WACC"]
@@ -793,37 +805,46 @@ def test_phase1_berger_and_bank_excess_return_models(monkeypatch):
 
         for yr in range(2022, 2027):
             rev = 9000e7 * (1.07 ** (yr - 2022))
+            is_complete_hist = yr >= 2023
+            m_b: dict = {
+                "revenue": rev,
+                "ebitda": rev * 0.16,
+                "ebit": rev * 0.13,
+                "operating_income": rev * 0.13,
+                "interest_expense": rev * 0.01,
+                "pretax_income": rev * 0.13,
+                "tax_expense": rev * 0.033,
+                "net_income": rev * 0.097,
+                "cash_and_equivalents": 500e7,
+                "total_debt": 750e7,
+                "total_assets": 7200e7,
+                "total_liabilities": 2600e7,
+                "total_equity": 4600e7,
+                "operating_cash_flow": rev * 0.12,
+                "capex": -rev * 0.04,
+                "free_cash_flow": rev * 0.08,
+                "eps": (rev * 0.097) / 1_165_800_000,
+            }
+            if is_complete_hist:
+                m_b.update({
+                    "cogs": rev * 0.60,
+                    "gross_profit": rev * 0.40,
+                    "operating_expenses": rev * 0.24,
+                    "depreciation": rev * 0.03,
+                    "current_assets": 3800e7,
+                    "current_liabilities": 1800e7,
+                    "net_ppe": 2200e7,
+                    "trade_receivables": 1200e7,
+                    "inventory": 1500e7,
+                    "trade_payables": 800e7,
+                })
             db.add(
                 FinancialPeriod(
                     company_id=berger.id,
                     fiscal_year=yr,
                     fiscal_period=f"FY{yr}",
                     statement_type="annual_combined",
-                    metrics_json={
-                        "revenue": rev,
-                        "cogs": rev * 0.60,
-                        "gross_profit": rev * 0.40,
-                        "operating_expenses": rev * 0.24,
-                        "ebitda": rev * 0.16,
-                        "depreciation": rev * 0.03,
-                        "ebit": rev * 0.13,
-                        "operating_income": rev * 0.13,
-                        "interest_expense": rev * 0.01,
-                        "pretax_income": rev * 0.13,
-                        "tax_expense": rev * 0.033,
-                        "net_income": rev * 0.097,
-                        "cash_and_equivalents": 500e7,
-                        "total_debt": 750e7,
-                        "current_assets": 3800e7,
-                        "current_liabilities": 1800e7,
-                        "total_assets": 7200e7,
-                        "total_liabilities": 2600e7,
-                        "total_equity": 4600e7,
-                        "operating_cash_flow": rev * 0.12,
-                        "capex": -rev * 0.04,
-                        "free_cash_flow": rev * 0.08,
-                        "eps": (rev * 0.097) / 1_165_800_000,
-                    },
+                    metrics_json=m_b,
                 )
             )
             b_rev = 150000e7 * (1.10 ** (yr - 2022))
@@ -881,6 +902,22 @@ def test_phase1_berger_and_bank_excess_return_models(monkeypatch):
         assert ev_b.eval_cell("WACC", "C8") == 0  # PIDILITIND excluded by default
         assert ev_b.eval_cell("WACC", "C9") == 0  # GRASIM excluded by default
         assert ev_b.eval_cell("DCF", "C55") < 0.70  # 10Y horizon drops TV share well below 5Y
+
+        # Acceptance Test 5 (1.13): FY22 lacking COGS/BS excluded -> OpEx blank, Ratio/IG show 4 yrs
+        assert wb_b["Data Sheet"]["C67"].value == 0
+        assert wb_b["Data Sheet"]["G67"].value == 1
+        assert ev_b.eval_cell("HistoricalFS", "C11") == ""  # Never fold COGS into OpEx!
+        assert ev_b.eval_cell("Intrinsic Growth", "I12") == 4  # Strictly 4 comparable years (FY23-FY26)
+        assert ev_b.eval_cell("Ratio Analysis", "J12") == 4  # Comparable Yrs (n) == 4
+
+        # Acceptance Test 6 (1.10, 1.11, 1.12, 1.15): Integrated 3-Stmt BS_Forecast Check == 0 across FY26..FY36E
+        for ci in range(3, 14):
+            cl = get_column_letter(ci)
+            assert abs(ev_b.eval_cell("BS_Forecast", f"{cl}24")) < 0.05
+            assert ev_b.eval_cell("BS_Forecast", f"{cl}25") == "OK"
+        assert wb_b["Forecast"]["H9"].value == "=Schedules!D8"   # D&A from PP&E roll-forward
+        assert wb_b["Forecast"]["H12"].value == "=Schedules!D18"  # Interest from Debt schedule
+        assert wb_b["DCF"]["C20"].value == "=Schedules!D26"       # dNWC from DSO/DIO/DPO days schedule
 
         # 5Y horizon with Apr 1 val date must discount TV at N-0.5 = 4.5 (Acceptance Test 1 parity)
         buf_5y = generate_financial_model_xlsx(berger, b_periods, db, projection_years=5, valuation_date_override=_date(2026, 4, 1))

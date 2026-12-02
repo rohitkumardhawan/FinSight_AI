@@ -235,12 +235,12 @@ def _extract_periods(
 
         # P&L normalization
         rev = _finite(m.get("revenue"))
-        cogs = _finite(m.get("cost_of_revenue"))
+        cogs = _finite(m.get("cost_of_revenue") if m.get("cost_of_revenue") is not None else m.get("cogs"))
         if cogs is not None and cogs <= 0:
             cogs = None
         gp = (rev - cogs) if (cogs is not None and rev is not None) else None
 
-        da = _finite(m.get("depreciation_amortization"))
+        da = _finite(m.get("depreciation_amortization") if m.get("depreciation_amortization") is not None else m.get("depreciation"))
         if da is not None:
             da = abs(da)
 
@@ -269,13 +269,10 @@ def _extract_periods(
         elif ebitda is None and ebit is not None:
             ebitda = ebit
 
-        # Fix 3: OpEx strictly EXCLUDING D&A so GP - OpEx = EBITDA & EBITDA - D&A = EBIT
+        # Fix 3 + Phase 2 (1.13): OpEx strictly EXCLUDING D&A ONLY when COGS is present (never fold COGS into OpEx!)
         opex_excl_da: Optional[float] = None
-        if ebitda is not None:
-            if gp is not None:
-                opex_excl_da = gp - ebitda
-            elif rev is not None:
-                opex_excl_da = rev - ebitda
+        if ebitda is not None and gp is not None:
+            opex_excl_da = gp - ebitda
 
         if pbt is not None and ebit is not None:
             other_inc = pbt - (ebit - (interest or 0.0))
@@ -357,7 +354,7 @@ def _extract_periods(
         curr_liab = _finite(m.get("current_liabilities"))
 
         cfo = _finite(m.get("operating_cash_flow"))
-        capex = _finite(m.get("capital_expenditure"))
+        capex = _finite(m.get("capital_expenditure") if m.get("capital_expenditure") is not None else m.get("capex"))
         if capex is not None:
             capex = abs(capex)
         cfi = _finite(m.get("investing_cash_flow"))
@@ -371,9 +368,39 @@ def _extract_periods(
             if payout_pct is not None and 0 < payout_pct <= 200:
                 div_paid = pat * (payout_pct / 100.0)
 
+        # Phase 2 (1.13): Data completeness flags & anomaly detection per year
+        is_comp_pnl = (rev is not None and cogs is not None and da is not None and ebit is not None and pat is not None)
+        is_comp_bs = (ta is not None and eq is not None and (curr_assets is not None or (rec is not None and invt is not None)))
+        is_comparable = 1 if (is_comp_pnl and is_comp_bs) else 0
+        anomalies: List[str] = []
+        if cogs is None or da is None:
+            anomalies.append("Missing COGS/D&A (non-comparable)")
+        if not is_comp_bs:
+            anomalies.append("Incomplete BS lines")
+        if other_inc is not None and rev is not None and rev > 0 and other_inc < -(0.02 * rev):
+            anomalies.append("Suspicious Negative Other Income")
+        anomaly_flag = "; ".join(anomalies) if anomalies else "Comparable Full 3-Stmt"
+
+        # Phase 2 (1.14): Quarterly period-end label (Indian Mar-FY vs Dec-FY)
+        q_end_lbl = str(m.get("period_end") or m.get("date") or "")[:10]
+        if not q_end_lbl and is_q:
+            m_q_lbl = re.search(r"Q(\d)\s*(?:FY)?(\d{2,4})?", fp, re.IGNORECASE)
+            if m_q_lbl:
+                qn_i = int(m_q_lbl.group(1))
+                qy_raw = int(m_q_lbl.group(2)) if m_q_lbl.group(2) else int(fy or 2026)
+                if qy_raw < 100:
+                    qy_raw += 2000
+                if is_inr:
+                    q_months = {1: ("Jun", qy_raw - 1), 2: ("Sep", qy_raw - 1), 3: ("Dec", qy_raw - 1), 4: ("Mar", qy_raw)}
+                else:
+                    q_months = {1: ("Mar", qy_raw), 2: ("Jun", qy_raw), 3: ("Sep", qy_raw), 4: ("Dec", qy_raw)}
+                m_str, y_num = q_months.get(qn_i, ("Mar", qy_raw))
+                q_end_lbl = f"{m_str}-{str(y_num)[-2:]}"
+
         norm = {
             "fiscal_year": int(fy) if fy else None,
             "fiscal_period": fp or (f"FY{fy}" if fy else ""),
+            "period_end_label": q_end_lbl or fp,
             "statement_type": stmt,
             "revenue": rev,
             "cost_of_revenue": cogs,
@@ -415,6 +442,8 @@ def _extract_periods(
             "financing_cash_flow": cff,
             "free_cash_flow": fcf,
             "share_price": _finite(m.get("share_price")),
+            "is_comparable": is_comparable,
+            "anomaly_flag": anomaly_flag,
         }
 
         if is_q:
@@ -440,6 +469,12 @@ def _extract_periods(
             ap["share_capital"] = known_share_cap
         if ap.get("retained_earnings") is None and ap.get("total_equity") is not None and ap.get("share_capital") is not None:
             ap["retained_earnings"] = ap["total_equity"] - ap["share_capital"]
+
+    # Fallback: if a tiny DB fixture has 0 complete 3-statement years, mark any year with revenue+PAT as comparable
+    if annual_list and sum(ap.get("is_comparable", 0) for ap in annual_list) == 0:
+        for ap in annual_list:
+            if ap.get("revenue") is not None and ap.get("net_income") is not None:
+                ap["is_comparable"] = 1
 
     quarterly_list = [q_map[k][1] for k in sorted(q_map.keys())]
     if len(quarterly_list) > 8:
@@ -607,9 +642,34 @@ def _build_data_sheet(
             val = _scaled(v, scale) if (v is not None and key != "eps") else (round(float(v), 2) if v is not None else None)
             format_cell(ws.cell(row=r_i, column=3 + i), val, acct_fmt if key != "shares_outstanding" else NUM_FMT_ACCOUNTING, BLUE_INPUT_FONT)
 
-    # Quarterly Block (Rows 58..63)
+    # Trade Payables & Data Completeness Audit (Rows 66..69 — preserves Rows 1..56 layout identically)
+    ws.cell(row=66, column=1, value="Trade Payables (Creditors)").font = Font(name="Calibri", size=10, color="0F172A")
+    ws.cell(row=66, column=2, value="trade_payables").font = MUTED_LABEL_FONT
+    for i, ap in enumerate(annual_list):
+        tp_v = _scaled(ap.get("trade_payables"), scale) if ap.get("trade_payables") is not None else None
+        format_cell(ws.cell(row=66, column=3 + i), tp_v, acct_fmt, BLUE_INPUT_FONT)
+
+    ws.cell(row=67, column=1, value="Comparable Full-Stmt Year? (1/0)").font = Font(name="Calibri", size=10, bold=True, color="0F172A")
+    ws.cell(row=67, column=2, value="is_comparable").font = MUTED_LABEL_FONT
+    for i, ap in enumerate(annual_list):
+        format_cell(ws.cell(row=67, column=3 + i), ap.get("is_comparable", 1), "0", BLUE_INPUT_BOLD, align="center")
+
+    ws.cell(row=68, column=1, value="Source Completeness / Anomaly Flag").font = MUTED_LABEL_FONT
+    ws.cell(row=68, column=2, value="anomaly_flag").font = MUTED_LABEL_FONT
+    for i, ap in enumerate(annual_list):
+        fl_txt = ap.get("anomaly_flag") or "Comparable Full 3-Stmt"
+        c_fl = ws.cell(row=68, column=3 + i, value=sanitize_text(fl_txt))
+        c_fl.font = WARN_FONT if "Negative" in fl_txt or "Incomplete" in fl_txt or "Missing" in fl_txt else PASS_FONT
+        c_fl.alignment = Alignment(horizontal="center", vertical="center")
+
+    # Quarterly Block (Rows 58..64 with Period End Dates, LTM Sum & >300 bps Forecast Divergence Alert)
     if quarterly_list:
-        ws.cell(row=58, column=1, value=f"QUARTERLY FINANCIAL RESULTS (Last {len(quarterly_list)} Quarters)").font = HEADER_FONT
+        ltm_col = 3 + len(quarterly_list)
+        ltm_cl = get_column_letter(ltm_col)
+        q4_start_cl = get_column_letter(3 + max(0, len(quarterly_list) - 4))
+        q4_end_cl = get_column_letter(2 + len(quarterly_list))
+
+        ws.cell(row=58, column=1, value=f"QUARTERLY FINANCIAL RESULTS (Last {len(quarterly_list)} Quarters + LTM)").font = HEADER_FONT
         ws.cell(row=58, column=1).fill = SUBHEADER_FILL
         ws.cell(row=58, column=2).fill = SUBHEADER_FILL
         for i, q in enumerate(quarterly_list):
@@ -617,11 +677,26 @@ def _build_data_sheet(
             c.font = HEADER_FONT
             c.fill = SUBHEADER_FILL
             c.alignment = Alignment(horizontal="center", vertical="center")
+        c_ltm_h = ws.cell(row=58, column=ltm_col, value="LTM (Last 4Q)")
+        c_ltm_h.font = HEADER_FONT
+        c_ltm_h.fill = DEEP_NAVY_FILL
+        c_ltm_h.alignment = Alignment(horizontal="center", vertical="center")
+
+        ws.cell(row=59, column=1, value="Period Ending Date").font = Font(name="Calibri", size=9, bold=True, color="334155")
+        ws.cell(row=59, column=2, value="period_end_label").font = MUTED_LABEL_FONT
+        for i, q in enumerate(quarterly_list):
+            c_pd = ws.cell(row=59, column=3 + i, value=sanitize_text(q.get("period_end_label") or q.get("fiscal_period")))
+            c_pd.font = MUTED_LABEL_FONT
+            c_pd.alignment = Alignment(horizontal="center", vertical="center")
+        c_pd_ltm = ws.cell(row=59, column=ltm_col, value="Trailing 12M")
+        c_pd_ltm.font = BLACK_FORMULA_BOLD
+        c_pd_ltm.alignment = Alignment(horizontal="center", vertical="center")
+
         for lbl, key, r_i in [
-            ("Quarterly Revenue", "revenue", 59),
-            ("Quarterly Operating Profit", "operating_income", 60),
-            ("Quarterly Net Profit", "net_income", 61),
-            ("Quarterly Diluted EPS", "eps", 62),
+            ("Quarterly Revenue", "revenue", 60),
+            ("Quarterly Operating Profit (EBITDA / EBIT per Source)", "operating_income", 61),
+            ("Quarterly Net Profit", "net_income", 62),
+            ("Quarterly Diluted EPS", "eps", 63),
         ]:
             ws.cell(row=r_i, column=1, value=lbl).font = Font(name="Calibri", size=10, color="0F172A")
             ws.cell(row=r_i, column=2, value=key).font = MUTED_LABEL_FONT
@@ -629,6 +704,20 @@ def _build_data_sheet(
                 v = q.get(key)
                 val = _scaled(v, scale) if (v is not None and key != "eps") else (round(float(v), 2) if v is not None else None)
                 format_cell(ws.cell(row=r_i, column=3 + i), val, acct_fmt, BLUE_INPUT_FONT)
+            format_cell(ws.cell(row=r_i, column=ltm_col), f"=SUM({q4_start_cl}{r_i}:{q4_end_cl}{r_i})", acct_fmt, BLACK_FORMULA_BOLD, fill=HIGHLIGHT_FILL)
+
+        ws.cell(row=64, column=1, value="Quarterly Operating Margin %").font = Font(name="Calibri", size=10, bold=True, color="0F172A")
+        ws.cell(row=64, column=2, value="op_margin_pct").font = MUTED_LABEL_FONT
+        for ci in range(3, ltm_col + 1):
+            cl = get_column_letter(ci)
+            format_cell(ws.cell(row=64, column=ci), f'=IF(AND(ISNUMBER({cl}60),{cl}60>0,ISNUMBER({cl}61)), {cl}61/{cl}60, "")', NUM_FMT_PERCENTAGE, BLACK_FORMULA_BOLD if ci == ltm_col else BLACK_FORMULA_FONT, fill=HIGHLIGHT_FILL if ci == ltm_col else None)
+        format_cell(
+            ws.cell(row=64, column=ltm_col + 1),
+            f'=IF(AND(ISNUMBER({ltm_cl}64),ISNUMBER(Assumptions!$C$7)), IF(ABS({ltm_cl}64-Assumptions!$C$7)>0.03, "WARNING: >300 bps vs Forecast EBITDA% ("&TEXT({ltm_cl}64,"0.0%")&" vs "&TEXT(Assumptions!$C$7,"0.0%")&")", "OK (Within 300 bps of Forecast)"), "")',
+            "@",
+            WARN_FONT,
+            fill=ACCENT_FILL,
+        )
 
     latest_hist_col = get_column_letter(2 + len(annual_list)) if annual_list else "C"
     for offset in range(len(annual_list) - 1, -1, -1):
@@ -637,7 +726,7 @@ def _build_data_sheet(
             latest_hist_col = get_column_letter(3 + offset)
             break
 
-    autofit_columns(ws, min_col=1, max_col=14)
+    autofit_columns(ws, min_col=1, max_col=15)
     return ws, latest_hist_col
 
 
@@ -754,6 +843,11 @@ def _build_historical_fs(wb, annual_list: List[Dict[str, Any]], currency: str) -
     _link(53, "Cash Flow from Financing Activities (CFF)", 55, indent=True)
     _calc(54, "Free Cash Flow (FCF = CFO - CapEx)", lambda c, p: f'=IF(AND(ISNUMBER({c}50),ISNUMBER({c}51)), {c}50-ABS({c}51), IF(ISNUMBER({c}50), {c}50, ""))', bold=True, fill=HIGHLIGHT_FILL, border=TOTAL_BORDER)
     _calc(55, "  Cash Conversion (CFO / EBITDA %)", lambda c, p: f'=IF(AND(ISNUMBER({c}50),ISNUMBER({c}12),{c}12<>0), {c}50/{c}12, "")', NUM_FMT_PERCENTAGE, indent=True)
+
+    style_row_header(ws.cell(row=57, column=1), "Data Quality / 3-Stmt Comparability Status", is_bold=True)
+    for i, cl in enumerate(col_letters):
+        c_dq = ws.cell(row=57, column=3 + i)
+        format_cell(c_dq, f'=IF(\'Data Sheet\'!{cl}67=1, "Comparable", "n/a - source unavailable ("&\'Data Sheet\'!{cl}68&")")', "@", MUTED_LABEL_FONT, align="center")
 
     autofit_columns(ws, min_col=1, max_col=14)
     return ws
@@ -874,10 +968,19 @@ def _build_ratio_analysis(wb, num_years: int = 10) -> openpyxl.worksheet.workshe
         c.font = HEADER_FONT
         c.fill = NAVY_FILL
         c.alignment = Alignment(horizontal="center", vertical="center")
-    ws.cell(row=4, column=3 + num_years, value=f"{num_years}Y Mean").font = HEADER_FONT
+    ws.cell(row=4, column=3 + num_years, value="Comparable Mean").font = HEADER_FONT
     ws.cell(row=4, column=3 + num_years).fill = NAVY_FILL
-    ws.cell(row=4, column=4 + num_years, value=f"{num_years}Y Median").font = HEADER_FONT
+    ws.cell(row=4, column=4 + num_years, value="Comparable Median").font = HEADER_FONT
     ws.cell(row=4, column=4 + num_years).fill = NAVY_FILL
+    ws.cell(row=4, column=5 + num_years, value="Comparable Yrs (n)").font = HEADER_FONT
+    ws.cell(row=4, column=5 + num_years).fill = DEEP_NAVY_FILL
+    hlp_start_idx = 7 + num_years
+    hlp_start_c = get_column_letter(hlp_start_idx)
+    hlp_end_c = get_column_letter(hlp_start_idx + num_years - 1)
+    for i, cl in enumerate(col_letters):
+        c_h = ws.cell(row=4, column=hlp_start_idx + i, value=f"Cmp_{cl}")
+        c_h.font = MUTED_LABEL_FONT
+        c_h.fill = ACCENT_FILL
 
     def _yoy(row_i: int, c: str, p: Optional[str]) -> str:
         if p is None:
@@ -933,12 +1036,23 @@ def _build_ratio_analysis(wb, num_years: int = 10) -> openpyxl.worksheet.workshe
             for i, cl in enumerate(col_letters):
                 pl = col_letters[i - 1] if i > 0 else None
                 format_cell(ws.cell(row=curr_row, column=3 + i), fn(cl, pl), fmt, BLACK_FORMULA_FONT)
-            format_cell(ws.cell(row=curr_row, column=3 + num_years), f'=IFERROR(AVERAGEIF({start_c}{curr_row}:{end_c}{curr_row}, "<>0"), "")', fmt, BLACK_FORMULA_BOLD)
-            format_cell(ws.cell(row=curr_row, column=4 + num_years), f'=IFERROR(MEDIAN({start_c}{curr_row}:{end_c}{curr_row}), "")', fmt, BLACK_FORMULA_BOLD)
+                format_cell(
+                    ws.cell(row=curr_row, column=hlp_start_idx + i),
+                    f'=IF(AND(\'Data Sheet\'!{cl}$67=1,ISNUMBER({cl}{curr_row}),{cl}{curr_row}<>0), {cl}{curr_row}, "")',
+                    fmt,
+                    MUTED_LABEL_FONT,
+                    fill=ACCENT_FILL,
+                )
+            format_cell(ws.cell(row=curr_row, column=3 + num_years), f'=IFERROR(AVERAGE({hlp_start_c}{curr_row}:{hlp_end_c}{curr_row}), "")', fmt, BLACK_FORMULA_BOLD)
+            format_cell(ws.cell(row=curr_row, column=4 + num_years), f'=IFERROR(MEDIAN({hlp_start_c}{curr_row}:{hlp_end_c}{curr_row}), "")', fmt, BLACK_FORMULA_BOLD)
+            format_cell(ws.cell(row=curr_row, column=5 + num_years), f'=COUNT({hlp_start_c}{curr_row}:{hlp_end_c}{curr_row})', '0" yrs"', MUTED_LABEL_FONT, align="center")
             curr_row += 1
         curr_row += 1
 
-    autofit_columns(ws, min_col=1, max_col=16)
+    autofit_columns(ws, min_col=1, max_col=6 + num_years)
+    for h_ci in range(hlp_start_idx, hlp_start_idx + num_years):
+        ws.column_dimensions[get_column_letter(h_ci)].width = 10
+        ws.column_dimensions[get_column_letter(h_ci)].hidden = True
     return ws
 
 
@@ -949,12 +1063,13 @@ def _build_assumptions(
     fcf_growth_override: Optional[float] = None,
     projection_years: int = 10,
 ) -> openpyxl.worksheet.worksheet.Worksheet:
-    """Tab 6: Assumptions — 3-Phase 10Y Forecast Drivers (Y1-Y5 Inputs + Y6-Y10 Linear Fade + Steady Target)."""
+    """Tab 6: Assumptions — 3-Phase 10Y Forecast Drivers + Historical CAGR Blend + Schedule Drivers."""
     ws = wb.create_sheet(title="Assumptions")
     ws.views.sheetView[0].showGridLines = True
 
     horizon = max(5, min(10, int(projection_years or 10)))
     is_bank = _is_bank_or_nbfc(company)
+    num_hist = max(1, len(annual_list))
     latest_fy = annual_list[-1].get("fiscal_year") or 2026 if annual_list else 2026
     proj_lbls = [f"FY{str(latest_fy + 1 + i)[-2:]}E" for i in range(horizon)]
     target_col = 3 + horizon
@@ -970,23 +1085,24 @@ def _build_assumptions(
     ws.row_dimensions[1].height = 28
 
     ws.merge_cells(f"A2:{max_hdr_l}2")
-    ws["A2"].value = "YELLOW fill = Key Assumptions (Blue inputs Y1-Y5); Y6-Y10 (Black formulas) fade linearly toward Phase-3 Steady-State Target."
+    ws["A2"].value = "YELLOW fill = Key Assumptions; Y1-Y5 blend Historical 3Y/5Y/Max CAGRs; Y6-Y10 fade linearly toward GDP Steady-State Target."
     ws["A2"].font = MUTED_LABEL_FONT
     ws["A2"].fill = ACCENT_FILL
     ws.row_dimensions[2].height = 18
 
-    headers = ["Driver / Assumption Parameter", "Benchmark / Unit"] + proj_lbls + ["Fade Target (Yr 10)", "Rationale / Analytical Driver"]
+    headers = ["Driver / Assumption Parameter", "Benchmark / Unit"] + proj_lbls + ["Fade Target (Yr 10)", "Rationale / Analytical Driver (Formula-Driven)"]
     for ci, h_txt in enumerate(headers, start=1):
         c = ws.cell(row=5, column=ci, value=h_txt)
         c.font = HEADER_FONT
         c.fill = NAVY_FILL if ci <= 7 or ci >= target_col else DEEP_NAVY_FILL
         c.alignment = Alignment(horizontal="left" if ci in (1, rat_col) else "center", vertical="center")
 
+    comp_list = [ap for ap in annual_list if ap.get("is_comparable", 1) == 1] or annual_list
     rev_list = [ap["revenue"] for ap in annual_list if ap.get("revenue") and ap["revenue"] > 0]
 
     def _ratio_avg(key: str, default_v: float, lo: float = 0.0, hi: float = 0.85, take_abs: bool = False) -> float:
         ratios = []
-        for ap in annual_list[-5:]:
+        for ap in comp_list[-5:]:
             rv, val = ap.get("revenue"), ap.get(key)
             if rv and rv > 0 and val is not None:
                 ratios.append((abs(val) if take_abs else val) / rv)
@@ -1007,17 +1123,18 @@ def _build_assumptions(
     oi_pct = _ratio_avg("other_income", 0.015, lo=0.0, hi=0.20)
     int_pct = _ratio_avg("interest_expense", 0.005, lo=0.0, hi=0.25, take_abs=True)
     capex_pct = _ratio_avg("capital_expenditure", 0.045, lo=0.0, hi=0.35, take_abs=True)
+    cogs_pct = _ratio_avg("cost_of_revenue", 0.58, lo=0.10, hi=0.90)
 
     is_inr = (company.currency or "INR").upper() == "INR"
     tax_ratios = [
         max(0.0, min(0.45, ap["tax_expense"] / ap["profit_before_tax"]))
-        for ap in annual_list[-5:]
+        for ap in comp_list[-5:]
         if ap.get("profit_before_tax") and ap["profit_before_tax"] > 0 and ap.get("tax_expense") is not None and ap["tax_expense"] >= 0
     ]
     eff_tax = round(sum(tax_ratios) / len(tax_ratios), 4) if tax_ratios else (0.2517 if is_inr else 0.21)
 
     nwc_ratios = []
-    for ap in annual_list[-5:]:
+    for ap in comp_list[-5:]:
         rv, rec, invt, pay, ca, cl, cash = (
             ap.get("revenue"),
             ap.get("receivables"),
@@ -1036,42 +1153,119 @@ def _build_assumptions(
                 nwc_ratios.append(max(-0.10, min(0.12, (ncnwc / rv) * 0.50)))
     nwc_pct = round(sum(nwc_ratios) / len(nwc_ratios), 4) if nwc_ratios else 0.10
 
+    # Phase 2 (1.10, 1.12): Historical D&A % of Opening Net Block + DSO/DIO/DPO working capital days
+    da_nb_rates = []
+    for k in range(1, len(annual_list)):
+        prev_nb = annual_list[k - 1].get("net_ppe")
+        curr_da = annual_list[k].get("depreciation_amortization")
+        if prev_nb and prev_nb > 0 and curr_da is not None and curr_da >= 0:
+            da_nb_rates.append(min(0.45, max(0.02, curr_da / prev_nb)))
+    da_on_nb = round(sum(da_nb_rates[-3:]) / len(da_nb_rates[-3:]), 4) if da_nb_rates else 0.12
+
+    dso_list, dio_list, dpo_list = [], [], []
+    for ap in comp_list[-3:]:
+        rv, cg, rc, iv, py = ap.get("revenue"), ap.get("cost_of_revenue"), ap.get("receivables"), ap.get("inventory"), ap.get("trade_payables")
+        if rv and rv > 0 and rc is not None:
+            dso_list.append(max(5.0, min(180.0, (rc * 365.0) / rv)))
+        if cg and cg > 0 and iv is not None:
+            dio_list.append(max(0.0, min(240.0, (iv * 365.0) / cg)))
+        if cg and cg > 0 and py is not None:
+            dpo_list.append(max(5.0, min(200.0, (py * 365.0) / cg)))
+    dso_days = round(sum(dso_list) / len(dso_list), 1) if dso_list else 40.0
+    dio_days = round(sum(dio_list) / len(dio_list), 1) if dio_list else 60.0
+    dpo_days = round(sum(dpo_list) / len(dpo_list), 1) if dpo_list else 45.0
+
     phase1_years = min(5, horizon)
     fade_years = max(0, horizon - 5)
 
-    def _make_row_vals(r_i: int, p1_vals: List[float], fade_tgt: float):
+    def _make_row_vals(r_i: int, p1_vals: List[Any], fade_tgt: float):
         vals: List[Any] = list(p1_vals)
         if fade_years > 0:
             for k in range(1, fade_years + 1):
                 vals.append(f"=G{r_i}+(${target_col_l}{r_i}-G{r_i})*({k}/{fade_years})")
         return vals
 
-    # Default nominal GDP fade target 5.0% (or scaled when g override explicitly low)
+    # Phase 2 (1.9): Revenue CAGR Anchor Block (Rows 18..23) BEFORE writing Row 6 so Row 6 links cleanly!
+    last_h_col = get_column_letter(2 + num_hist)
+    y3_col = get_column_letter(max(3, 2 + num_hist - 3))
+    y5_col = get_column_letter(max(3, 2 + num_hist - 5))
+    cagr_max_span = max(1, num_hist - 1)
+
+    cagr_3y_f = f'=IFERROR((HistoricalFS!{last_h_col}6/HistoricalFS!{y3_col}6)^(1/3)-1, "")' if num_hist >= 4 else ""
+    cagr_5y_f = f'=IFERROR((HistoricalFS!{last_h_col}6/HistoricalFS!{y5_col}6)^(1/5)-1, "")' if num_hist >= 6 else ""
+    cagr_max_f = f'=IFERROR((HistoricalFS!{last_h_col}6/HistoricalFS!C6)^(1/{cagr_max_span})-1, "")' if num_hist >= 2 else 0.10
+
+    ws.cell(row=18, column=1, value="1. HISTORICAL REVENUE CAGR ANCHORS & BLEND (SECTION 1.9)").font = SECTION_LABEL_FONT
+    ws.cell(row=18, column=2, value="Historical CAGR").font = MUTED_LABEL_FONT
+    ws.cell(row=18, column=3, value="Blend Weight").font = MUTED_LABEL_FONT
+    anchor_rows = [
+        (19, "Historical 3-Year Revenue CAGR", cagr_3y_f, 0.40, "Near-term demand trajectory"),
+        (20, "Historical 5-Year Revenue CAGR", cagr_5y_f, 0.40, "Medium-term cycle average"),
+        (21, f"Historical {num_hist}Y (Max Avail) Revenue CAGR", cagr_max_f, 0.20, "Long-run secular growth anchor"),
+    ]
+    for r_i, lbl, cf, wt, note in anchor_rows:
+        style_row_header(ws.cell(row=r_i, column=1), lbl, is_indent=True)
+        format_cell(ws.cell(row=r_i, column=2), cf, NUM_FMT_PERCENTAGE, GREEN_LINK_FONT if str(cf).startswith("=") else BLUE_INPUT_FONT)
+        format_cell(ws.cell(row=r_i, column=3), wt, NUM_FMT_PERCENTAGE, BLUE_INPUT_FONT, fill=YELLOW_INPUT_FILL)
+        ws.cell(row=r_i, column=4, value=note).font = MUTED_LABEL_FONT
+
+    style_row_header(ws.cell(row=22, column=1), "Blended Revenue Growth Starting Point (Y1)", is_bold=True)
+    blend_f = '=IFERROR(MAX(-0.15, MIN(0.35, (IF(ISNUMBER(B19),B19*C19,0)+IF(ISNUMBER(B20),B20*C20,0)+IF(ISNUMBER(B21),B21*C21,0))/(IF(ISNUMBER(B19),C19,0)+IF(ISNUMBER(B20),C20,0)+IF(ISNUMBER(B21),C21,0)))), 0.10)'
+    format_cell(ws.cell(row=22, column=2), blend_f, NUM_FMT_PERCENTAGE, BLACK_FORMULA_BOLD, fill=HIGHLIGHT_FILL, border=TOTAL_BORDER)
+    ws.cell(row=22, column=3, value="=SUM(C19:C21)").number_format = NUM_FMT_PERCENTAGE
+    ws.cell(row=22, column=4, value="Drives Y1 Growth (Assumptions!C6) when no override active").font = MUTED_LABEL_FONT
+
+    style_row_header(ws.cell(row=23, column=1), "Phase-1 Annual Relative Taper Step", is_indent=True)
+    format_cell(ws.cell(row=23, column=2), 0.95, NUM_FMT_PERCENTAGE, BLUE_INPUT_FONT, fill=YELLOW_INPUT_FILL)
+    ws.cell(row=23, column=4, value="Y2..Y5 decay multiplier toward steady-state fade").font = MUTED_LABEL_FONT
+
+    # Phase 2 (1.10, 1.11, 1.12, 1.15): Schedule & Working Capital Days Drivers (Rows 25..32)
+    ws.cell(row=25, column=1, value="2. 3-STATEMENT SCHEDULE DRIVERS (PP&E, DEBT & WORKING CAPITAL DAYS)").font = SECTION_LABEL_FONT
+    ws.cell(row=25, column=2, value="Model Driver").font = MUTED_LABEL_FONT
+    ws.cell(row=25, column=4, value="Notes / Assumption Log Flag").font = MUTED_LABEL_FONT
+    sched_drivers = [
+        (26, "D&A Rate (% of Opening Net Block)", da_on_nb, NUM_FMT_PERCENTAGE, "Calibrated to trailing comparable D&A / Prior Net Block (Section 1.10)"),
+        (27, "Debtor Days (DSO = Rec * 365 / Sales)", dso_days, '0.0" d"', "Working capital days driver replacing % of dSales heuristic (Section 1.12)"),
+        (28, "Inventory Days (DIO = Inv * 365 / COGS)", dio_days, '0.0" d"', "Trailing inventory holding days (Section 1.12)"),
+        (29, "Payable Days (DPO = Payables * 365 / COGS)", dpo_days, '0.0" d"', "Trailing creditor payment days (Section 1.12)"),
+        (30, "Assumed COGS % of Sales (for DIO / DPO Base)", cogs_pct, NUM_FMT_PERCENTAGE, "Trailing comparable COGS % of revenue"),
+        (31, "Annual Debt Net Borrowing / (Paydown) %", 0.0, NUM_FMT_PERCENTAGE, "Debt schedule rollover policy (0% = constant gross debt; Section 1.11)"),
+        (32, "Dividend Payout Ratio (% PAT)", 0.25, NUM_FMT_PERCENTAGE, "YELLOW INPUT: Assumed 25% — exact historical dividend payout unsourced in FY26 BS/PL (Assumption Log)"),
+    ]
+    for r_i, lbl, val, fmt, note in sched_drivers:
+        style_row_header(ws.cell(row=r_i, column=1), lbl, is_bold=(r_i in (26, 32)))
+        format_cell(ws.cell(row=r_i, column=2), val, fmt, BLUE_INPUT_BOLD if r_i in (26, 32) else BLUE_INPUT_FONT, fill=YELLOW_INPUT_FILL)
+        ws.cell(row=r_i, column=4, value=note).font = MUTED_LABEL_FONT
+
     rev_fade_tgt = round(min(g, 0.05) if fcf_growth_override is None and g < 0.05 else 0.05, 4)
+    if fcf_growth_override is not None:
+        rev_p1 = [round(g * max(0.75, 1.0 - 0.05 * i), 4) for i in range(phase1_years)]
+    else:
+        rev_p1 = ["=B22"] + [f"={get_column_letter(2 + i)}6*$B$23" for i in range(1, phase1_years)]
 
     rows_def = [
-        ("Revenue / Sales Growth Rate %", "% YoY", [round(g * max(0.75, 1.0 - 0.05 * i), 4) for i in range(phase1_years)], rev_fade_tgt, NUM_FMT_PERCENTAGE, 6, True, "Y1-Y5 historical CAGR taper; Y6-Y10 fades linearly toward nominal GDP steady-state target."),
-        ("EBITDA Margin %", "% of Sales", [ebitda_m] * phase1_years, ebitda_m, NUM_FMT_PERCENTAGE, 7, True, "Calibrated to trailing 5Y average EBITDA margin from HistoricalFS."),
-        ("D&A as % of Sales", "% of Sales", [da_pct] * phase1_years, da_pct, NUM_FMT_PERCENTAGE, 8, False, "Aligned with company historical depreciation cadence."),
-        ("Other Income as % of Sales", "% of Sales", [oi_pct] * phase1_years, oi_pct, NUM_FMT_PERCENTAGE, 9, False, "Aligned with historical non-operating / treasury income ratio."),
-        ("Interest Expense as % of Sales", "% of Sales", [int_pct] * phase1_years, int_pct, NUM_FMT_PERCENTAGE, 10, False, "Calibrated to trailing finance cost burden as % of sales."),
-        ("Effective Corporate Tax Rate %", "% of EBT", [eff_tax] * phase1_years, eff_tax, NUM_FMT_PERCENTAGE, 11, False, "Trailing effective corporate tax rate on Profit Before Tax."),
-        ("Capital Expenditures (CapEx) % Sales", "% of Sales", [capex_pct] * phase1_years, capex_pct, NUM_FMT_PERCENTAGE, 12, True, "Reinvestment rate based on historical CapEx intensity."),
-        ("Net Working Capital (NWC) % Sales", "% of Sales", [nwc_pct] * phase1_years, nwc_pct, NUM_FMT_PERCENTAGE, 13, True, "Incremental NWC requirement as % of incremental annual revenue."),
+        ("Revenue / Sales Growth Rate %", "% YoY", rev_p1, rev_fade_tgt, NUM_FMT_PERCENTAGE, 6, True, f'="Blended 3Y ("&IF(ISNUMBER(B19),TEXT(B19,"0.0%"),"n/a")&") / 5Y ("&IF(ISNUMBER(B20),TEXT(B20,"0.0%"),"n/a")&") CAGR -> Y1 "&TEXT(C6,"0.0%")&" tapering to "&TEXT({target_col_l}6,"0.0%")&" GDP steady state."'),
+        ("EBITDA Margin %", "% of Sales", [ebitda_m] * phase1_years, ebitda_m, NUM_FMT_PERCENTAGE, 7, True, f'="Calibrated to comparable trailing EBITDA margin ("&TEXT(C7,"0.0%")&"), steady-state "&TEXT({target_col_l}7,"0.0%")&"."'),
+        ("Memo: Implied D&A % Sales (See Schedules!)", "% of Sales", [f"=IF(Forecast!{get_column_letter(3 + num_hist + i)}5>0, Forecast!{get_column_letter(3 + num_hist + i)}9/Forecast!{get_column_letter(3 + num_hist + i)}5, 0)" for i in range(phase1_years)], da_pct, NUM_FMT_PERCENTAGE, 8, False, '="Driven by PP&E roll-forward at "&TEXT(B26,"0.0%")&" of Opening Net Block (Schedules!)."'),
+        ("Other Income as % of Sales", "% of Sales", [oi_pct] * phase1_years, oi_pct, NUM_FMT_PERCENTAGE, 9, False, '="Comparable trailing non-operating / treasury income ("&TEXT(C9,"0.0%")&" of Sales)."'),
+        ("Memo: Implied Interest % Sales (See Schedules!)", "% of Sales", [f"=IF(Forecast!{get_column_letter(3 + num_hist + i)}5>0, Forecast!{get_column_letter(3 + num_hist + i)}12/Forecast!{get_column_letter(3 + num_hist + i)}5, 0)" for i in range(phase1_years)], int_pct, NUM_FMT_PERCENTAGE, 10, False, '="Driven by Debt Schedule (Avg Debt * WACC!Kd) — no circularity (Section 1.11)."'),
+        ("Effective Corporate Tax Rate %", "% of EBT", [eff_tax] * phase1_years, eff_tax, NUM_FMT_PERCENTAGE, 11, False, '="Trailing comparable effective tax rate ("&TEXT(C11,"0.0%")&" of EBT)."'),
+        ("Capital Expenditures (CapEx) % Sales", "% of Sales", [capex_pct] * phase1_years, capex_pct, NUM_FMT_PERCENTAGE, 12, True, '="Reinvestment CapEx intensity ("&TEXT(C12,"0.0%")&" of Sales) feeding PP&E roll-forward."'),
+        ("Memo: NWC % of dSales (vs Days Schedule)", "% of dSales", [nwc_pct] * phase1_years, nwc_pct, NUM_FMT_PERCENTAGE, 13, True, '="Reconciliation reference; active dNWC driven by DSO "&TEXT(B27,"0")&"d / DIO "&TEXT(B28,"0")&"d / DPO "&TEXT(B29,"0")&"d."'),
     ]
     if is_bank:
         roe_ratios = [
             max(0.05, min(0.30, ap["net_income"] / ap["total_equity"]))
-            for ap in annual_list[-5:]
+            for ap in comp_list[-5:]
             if ap.get("total_equity") and ap["total_equity"] > 0 and ap.get("net_income") is not None
         ]
         bank_roe = round(sum(roe_ratios) / len(roe_ratios), 4) if roe_ratios else 0.165
         rows_def.extend([
-            ("Bank Return on Equity (ROE) %", "% Equity", [bank_roe] * phase1_years, max(0.11, round(bank_roe * 0.90, 4)), NUM_FMT_PERCENTAGE, 14, True, "Trailing average ROE driving Bank Excess Return & P/B-ROE model."),
-            ("Bank Earnings Retention Ratio %", "% PAT", [0.78] * phase1_years, 0.72, NUM_FMT_PERCENTAGE, 15, False, "Portion of net profit reinvested into Tier-1 Book Equity."),
+            ("Bank Return on Equity (ROE) %", "% Equity", [bank_roe] * phase1_years, max(0.11, round(bank_roe * 0.90, 4)), NUM_FMT_PERCENTAGE, 14, True, f'="Trailing comparable ROE ("&TEXT(C14,"0.0%")&") fading to "&TEXT({target_col_l}14,"0.0%")&" in Excess Return model."'),
+            ("Bank Earnings Retention Ratio %", "% PAT", [0.78] * phase1_years, 0.72, NUM_FMT_PERCENTAGE, 15, False, '="Earnings retained into Tier-1 Book Equity ("&TEXT(C15,"0.0%")&")."'),
         ])
 
-    for lbl, unit, p1_vals, f_tgt, fmt, r_i, is_key, why in rows_def:
+    for lbl, unit, p1_vals, f_tgt, fmt, r_i, is_key, why_formula in rows_def:
         ws.row_dimensions[r_i].height = 22
         style_row_header(ws.cell(row=r_i, column=1), lbl, is_bold=True)
         ws.cell(row=r_i, column=2, value=unit).font = MUTED_LABEL_FONT
@@ -1082,7 +1276,7 @@ def _build_assumptions(
             font_use = BLACK_FORMULA_FONT if is_f else BLUE_INPUT_BOLD
             format_cell(ws.cell(row=r_i, column=3 + i), v, fmt, font_use, fill=fill_use)
         format_cell(ws.cell(row=r_i, column=target_col), f_tgt, fmt, BLUE_INPUT_BOLD, fill=YELLOW_INPUT_FILL if is_key else ACCENT_FILL)
-        ws.cell(row=r_i, column=rat_col, value=why).font = Font(name="Calibri", size=9, italic=True, color="334155")
+        format_cell(ws.cell(row=r_i, column=rat_col), why_formula, "@", Font(name="Calibri", size=9, italic=True, color="334155"), align="left")
 
     autofit_columns(ws, min_col=1, max_col=rat_col)
     return ws
@@ -1148,16 +1342,21 @@ def _build_forecast(
         format_cell(ws.cell(row=5, column=3 + num_hist + i), f"={proj_cols[i - 1]}5*(1+Assumptions!{ac}6)", acct_fmt, BLACK_FORMULA_BOLD, fill=ACCENT_FILL)
 
     rows_fc = [
-        (6, "  Sales Growth Rate %", True, lambda c: f'=IF(ISNUMBER(HistoricalFS!{c}7), HistoricalFS!{c}7, "")', lambda c, ac: f"=Assumptions!{ac}6", NUM_FMT_PERCENTAGE, False),
-        (7, "EBITDA", False, lambda c: f"=HistoricalFS!{c}12", lambda c, ac: f"={c}5*Assumptions!{ac}7", acct_fmt, True),
-        (8, "  EBITDA Margin %", True, lambda c: f"=HistoricalFS!{c}13", lambda c, ac: f"={c}7/{c}5", NUM_FMT_PERCENTAGE, False),
-        (9, "Depreciation & Amortization (D&A)", True, lambda c: f"=HistoricalFS!{c}14", lambda c, ac: f"={c}5*Assumptions!{ac}8", acct_fmt, False),
-        (10, "Operating Profit (EBIT)", False, lambda c: f"=HistoricalFS!{c}15", lambda c, ac: f"={c}7-{c}9", acct_fmt, True),
-        (11, "Other Income", True, lambda c: f"=HistoricalFS!{c}16", lambda c, ac: f"={c}5*Assumptions!{ac}9", acct_fmt, False),
-        (12, "Interest Expense", True, lambda c: f"=HistoricalFS!{c}17", lambda c, ac: f"={c}5*Assumptions!{ac}10", acct_fmt, False),
-        (13, "Profit Before Tax (EBT)", False, lambda c: f"=HistoricalFS!{c}18", lambda c, ac: f"={c}10+{c}11-{c}12", acct_fmt, True),
-        (14, "Tax Expense", True, lambda c: f"=HistoricalFS!{c}19", lambda c, ac: f"=IF({c}13>0, {c}13*Assumptions!{ac}11, 0)", acct_fmt, False),
-        (15, "Net Profit (PAT)", False, lambda c: f"=HistoricalFS!{c}22", lambda c, ac: f"={c}13-{c}14", acct_fmt, True),
+        (6, "  Sales Growth Rate %", True, lambda c: f'=IF(ISNUMBER(HistoricalFS!{c}7), HistoricalFS!{c}7, "")', lambda c, ac, sc: f"=Assumptions!{ac}6", NUM_FMT_PERCENTAGE, False),
+        (7, "EBITDA", False, lambda c: f"=HistoricalFS!{c}12", lambda c, ac, sc: f"={c}5*Assumptions!{ac}7", acct_fmt, True),
+        (8, "  EBITDA Margin %", True, lambda c: f"=HistoricalFS!{c}13", lambda c, ac, sc: f"={c}7/{c}5", NUM_FMT_PERCENTAGE, False),
+        (9, "Depreciation & Amortization (D&A)", True, lambda c: f"=HistoricalFS!{c}14", lambda c, ac, sc: f"=Schedules!{sc}8", acct_fmt, False),
+        (10, "Operating Profit (EBIT)", False, lambda c: f"=HistoricalFS!{c}15", lambda c, ac, sc: f"={c}7-{c}9", acct_fmt, True),
+        (11, "Other Income", True, lambda c: f"=HistoricalFS!{c}16", lambda c, ac, sc: f"={c}5*Assumptions!{ac}9", acct_fmt, False),
+        (12, "Interest Expense", True, lambda c: f"=HistoricalFS!{c}17", lambda c, ac, sc: f"=Schedules!{sc}18", acct_fmt, False),
+        (13, "Profit Before Tax (EBT)", False, lambda c: f"=HistoricalFS!{c}18", lambda c, ac, sc: f"={c}10+{c}11-{c}12", acct_fmt, True),
+        (14, "Tax Expense", True, lambda c: f"=HistoricalFS!{c}19", lambda c, ac, sc: f"=IF({c}13>0, {c}13*Assumptions!{ac}11, 0)", acct_fmt, False),
+        (15, "Net Profit (PAT)", False, lambda c: f"=HistoricalFS!{c}22", lambda c, ac, sc: f"={c}13-{c}14", acct_fmt, True),
+        (17, "Diluted Shares Outstanding", True, lambda c: f"=HistoricalFS!{c}24", lambda c, ac, sc: "='Data Sheet'!$B$9", NUM_FMT_ACCOUNTING, False),
+        (18, f"Projected Diluted EPS ({'₹' if is_inr else '$'})", False, lambda c: f"=HistoricalFS!{c}25", lambda c, ac, sc: f'=IF(AND(ISNUMBER({c}15),ISNUMBER({c}17),{c}17>0), {c}15/{c}17, 0)', acct_fmt, True),
+        (19, "Projected Dividends Paid", True, lambda c: f"=IF(ISNUMBER('Data Sheet'!{c}31), 'Data Sheet'!{c}31, 0)", lambda c, ac, sc: f"=IF({c}15>0, {c}15*Assumptions!$B$32, 0)", acct_fmt, False),
+        (20, f"Projected DPS ({'₹' if is_inr else '$'})", True, lambda c: f'=IF(AND(ISNUMBER({c}19),ISNUMBER({c}17),{c}17>0), {c}19/{c}17, 0)', lambda c, ac, sc: f'=IF(AND(ISNUMBER({c}19),ISNUMBER({c}17),{c}17>0), {c}19/{c}17, 0)', acct_fmt, False),
+        (21, "Implied Forward P/E at Current Price", False, lambda c: f'=IF(AND(ISNUMBER({c}18),{c}18>0), \'Data Sheet\'!$B$8/{c}18, "")', lambda c, ac, sc: f'=IF(AND(ISNUMBER({c}18),{c}18>0), \'Data Sheet\'!$B$8/{c}18, "")', NUM_FMT_MULTIPLE, False),
     ]
     for r_i, lbl, ind, h_fn, p_fn, fmt, is_b in rows_fc:
         style_row_header(ws.cell(row=r_i, column=1), lbl, is_bold=is_b, is_indent=ind)
@@ -1165,9 +1364,10 @@ def _build_forecast(
             format_cell(ws.cell(row=r_i, column=3 + i), h_fn(hc), fmt, GREEN_LINK_BOLD if is_b else GREEN_LINK_FONT)
         for i, pc in enumerate(proj_cols):
             ac = get_column_letter(3 + i)
+            sc = get_column_letter(4 + i)
             format_cell(
                 ws.cell(row=r_i, column=3 + num_hist + i),
-                p_fn(pc, ac),
+                p_fn(pc, ac, sc),
                 fmt,
                 BLACK_FORMULA_BOLD if is_b else BLACK_FORMULA_FONT,
                 fill=HIGHLIGHT_FILL if r_i == 15 else (ACCENT_FILL if is_b else None),
@@ -1175,6 +1375,354 @@ def _build_forecast(
             )
 
     autofit_columns(ws, min_col=1, max_col=2 + num_hist + horizon)
+    return ws
+
+
+def _build_schedules(
+    wb,
+    horizon: int = 10,
+    num_hist: int = 10,
+    latest_hist_col: str = "L",
+    latest_fy: int = 2026,
+    wacc_kd_row: int = 17,
+    currency: str = "INR",
+) -> openpyxl.worksheet.worksheet.Worksheet:
+    """Tab: Schedules — Integrated PP&E Roll-Forward (1.10), Debt Schedule (1.11) & WC Days Schedule (1.12)."""
+    ws = wb.create_sheet(title="Schedules")
+    ws.views.sheetView[0].showGridLines = True
+    ws.freeze_panes = "D5"
+
+    is_inr = (currency or "INR").upper() == "INR"
+    unit_lbl = "₹ Cr" if is_inr else currency
+    acct_fmt = _acct_fmt(currency)
+    last_col_l = get_column_letter(3 + horizon)
+
+    ws.merge_cells(f"A1:{last_col_l}1")
+    ws["A1"].value = f"INTEGRATED SUPPORTING SCHEDULES — PP&E ROLL-FORWARD, DEBT & WORKING CAPITAL DAYS ({unit_lbl})"
+    ws["A1"].font = TITLE_FONT
+    ws["A1"].fill = NAVY_FILL
+    ws["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws.row_dimensions[1].height = 28
+
+    ws.merge_cells(f"A2:{last_col_l}2")
+    ws["A2"].value = "Eliminates heuristic % of Sales D&A / Interest / dNWC; zero circularity (Debt uses scheduled balance, Cash comes from CF)."
+    ws["A2"].font = MUTED_LABEL_FONT
+    ws["A2"].fill = ACCENT_FILL
+    ws.row_dimensions[2].height = 18
+
+    ws.cell(row=4, column=1, value=f"Schedule Line Item ({unit_lbl})").font = HEADER_FONT
+    ws.cell(row=4, column=1).fill = NAVY_FILL
+    ws.cell(row=4, column=2, value="Formula / Driver").font = HEADER_FONT
+    ws.cell(row=4, column=2).fill = NAVY_FILL
+    c_base = ws.cell(row=4, column=3, value=f"FY{latest_fy} Base")
+    c_base.font = HEADER_FONT
+    c_base.fill = NAVY_FILL
+    c_base.alignment = Alignment(horizontal="center", vertical="center")
+    for i in range(horizon):
+        c = ws.cell(row=4, column=4 + i, value=f"FY{str(latest_fy + 1 + i)[-2:]}E")
+        c.font = HEADER_FONT
+        c.fill = DEEP_NAVY_FILL
+        c.alignment = Alignment(horizontal="center", vertical="center")
+
+    sc_cols = [get_column_letter(4 + i) for i in range(horizon)]
+    fc_cols = [get_column_letter(3 + num_hist + i) for i in range(horizon)]
+    ac_cols = [get_column_letter(3 + i) for i in range(horizon)]
+
+    def _hdr(r_i: int, title: str):
+        ws.cell(row=r_i, column=1, value=title).font = SECTION_LABEL_FONT
+        for ci in range(1, 4 + horizon):
+            ws.cell(row=r_i, column=ci).fill = ACCENT_FILL
+
+    # 1. PP&E Roll-Forward (Rows 5..10)
+    _hdr(5, f"1. PP&E / FIXED ASSETS ROLL-FORWARD ({unit_lbl}) — SECTION 1.10")
+    style_row_header(ws.cell(row=6, column=1), "Opening Net Block")
+    style_row_header(ws.cell(row=7, column=1), "(+) Capital Expenditures (CapEx)", is_indent=True)
+    style_row_header(ws.cell(row=8, column=1), "(-) Depreciation & Amortization (D&A)", is_indent=True)
+    style_row_header(ws.cell(row=9, column=1), "Closing Net Block", is_bold=True)
+    style_row_header(ws.cell(row=10, column=1), "  Memo: Implied D&A as % of Sales", is_indent=True)
+    ws.cell(row=6, column=2, value="Prior Closing Net Block").font = MUTED_LABEL_FONT
+    ws.cell(row=7, column=2, value="Sales * CapEx%").font = MUTED_LABEL_FONT
+    ws.cell(row=8, column=2, value="Opening Net Block * Rate (Assumptions!B26)").font = MUTED_LABEL_FONT
+    ws.cell(row=9, column=2, value="Opening + CapEx - D&A").font = MUTED_LABEL_FONT
+    ws.cell(row=10, column=2, value="D&A / Forecast Sales").font = MUTED_LABEL_FONT
+
+    format_cell(ws.cell(row=9, column=3), f"=IF(ISNUMBER('Data Sheet'!{latest_hist_col}40), 'Data Sheet'!{latest_hist_col}40, 0)", acct_fmt, GREEN_LINK_BOLD, fill=HIGHLIGHT_FILL, border=TOTAL_BORDER)
+    for i, (sc, fc, ac) in enumerate(zip(sc_cols, fc_cols, ac_cols)):
+        prev_sc = "C" if i == 0 else sc_cols[i - 1]
+        format_cell(ws.cell(row=6, column=4 + i), f"={prev_sc}9", acct_fmt, BLACK_FORMULA_FONT)
+        format_cell(ws.cell(row=7, column=4 + i), f"=Forecast!{fc}5*Assumptions!{ac}12", acct_fmt, BLACK_FORMULA_FONT)
+        format_cell(ws.cell(row=8, column=4 + i), f"={sc}6*Assumptions!$B$26", acct_fmt, BLACK_FORMULA_FONT)
+        format_cell(ws.cell(row=9, column=4 + i), f"={sc}6+{sc}7-{sc}8", acct_fmt, BLACK_FORMULA_BOLD, fill=HIGHLIGHT_FILL, border=TOTAL_BORDER)
+        format_cell(ws.cell(row=10, column=4 + i), f"=IF(Forecast!{fc}5>0, {sc}8/Forecast!{fc}5, 0)", NUM_FMT_PERCENTAGE, MUTED_LABEL_FONT)
+
+    # 2. Debt & Interest Schedule (Rows 12..18)
+    _hdr(12, f"2. DEBT & INTEREST EXPENSE SCHEDULE ({unit_lbl}) — SECTION 1.11")
+    style_row_header(ws.cell(row=13, column=1), "Opening Total Debt")
+    style_row_header(ws.cell(row=14, column=1), "(+) Net Borrowing / (Scheduled Paydown)", is_indent=True)
+    style_row_header(ws.cell(row=15, column=1), "Closing Total Debt", is_bold=True)
+    style_row_header(ws.cell(row=16, column=1), "Average Debt Balance", is_indent=True)
+    style_row_header(ws.cell(row=17, column=1), "Pre-Tax Cost of Debt (Kd %)", is_indent=True)
+    style_row_header(ws.cell(row=18, column=1), "Interest Expense (Avg Debt * Kd)", is_bold=True)
+    ws.cell(row=13, column=2, value="Prior Closing Debt").font = MUTED_LABEL_FONT
+    ws.cell(row=14, column=2, value="Opening Debt * Policy % (Assumptions!B31)").font = MUTED_LABEL_FONT
+    ws.cell(row=15, column=2, value="MAX(0, Opening + Net Change)").font = MUTED_LABEL_FONT
+    ws.cell(row=16, column=2, value="AVERAGE(Opening, Closing)").font = MUTED_LABEL_FONT
+    ws.cell(row=17, column=2, value="Link: WACC Pre-Tax Kd").font = MUTED_LABEL_FONT
+    ws.cell(row=18, column=2, value="Avg Debt * Kd -> Links to Forecast P&L").font = MUTED_LABEL_FONT
+
+    format_cell(ws.cell(row=15, column=3), f"=IF(ISNUMBER('Data Sheet'!{latest_hist_col}36), 'Data Sheet'!{latest_hist_col}36, 0)", acct_fmt, GREEN_LINK_BOLD, fill=HIGHLIGHT_FILL, border=TOTAL_BORDER)
+    for i, sc in enumerate(sc_cols):
+        prev_sc = "C" if i == 0 else sc_cols[i - 1]
+        format_cell(ws.cell(row=13, column=4 + i), f"={prev_sc}15", acct_fmt, BLACK_FORMULA_FONT)
+        format_cell(ws.cell(row=14, column=4 + i), f"={sc}13*Assumptions!$B$31", acct_fmt, BLACK_FORMULA_FONT)
+        format_cell(ws.cell(row=15, column=4 + i), f"=MAX(0, {sc}13+{sc}14)", acct_fmt, BLACK_FORMULA_BOLD, fill=HIGHLIGHT_FILL, border=TOTAL_BORDER)
+        format_cell(ws.cell(row=16, column=4 + i), f"=({sc}13+{sc}15)/2", acct_fmt, BLACK_FORMULA_FONT)
+        format_cell(ws.cell(row=17, column=4 + i), f"=WACC!$C${wacc_kd_row}", NUM_FMT_PERCENTAGE, GREEN_LINK_FONT)
+        format_cell(ws.cell(row=18, column=4 + i), f"={sc}16*{sc}17", acct_fmt, BLACK_FORMULA_BOLD, fill=ACCENT_FILL)
+
+    # 3. Working Capital from Activity Days & Reconciliation (Rows 20..28)
+    _hdr(20, f"3. WORKING CAPITAL SCHEDULE FROM DSO / DIO / DPO DAYS ({unit_lbl}) — SECTION 1.12")
+    style_row_header(ws.cell(row=21, column=1), "Forecast Cost of Goods Sold (COGS)")
+    style_row_header(ws.cell(row=22, column=1), "Trade Receivables (Sales * DSO / 365)", is_indent=True)
+    style_row_header(ws.cell(row=23, column=1), "Inventories (COGS * DIO / 365)", is_indent=True)
+    style_row_header(ws.cell(row=24, column=1), "Trade Payables (COGS * DPO / 365)", is_indent=True)
+    style_row_header(ws.cell(row=25, column=1), "Net Operating Working Capital (Rec + Inv - Pay)", is_bold=True)
+    style_row_header(ws.cell(row=26, column=1), "Change in NWC (dNWC = Current - Prior)", is_bold=True)
+    style_row_header(ws.cell(row=27, column=1), "  Memo: Old Method dNWC (dSales * NWC%)", is_indent=True)
+    style_row_header(ws.cell(row=28, column=1), "  Memo: dNWC Reconciliation Diff (Days - Old %)", is_indent=True)
+    ws.cell(row=21, column=2, value="Sales * COGS% (Assumptions!B30)").font = MUTED_LABEL_FONT
+    ws.cell(row=22, column=2, value="Assumptions!B27 (DSO)").font = MUTED_LABEL_FONT
+    ws.cell(row=23, column=2, value="Assumptions!B28 (DIO)").font = MUTED_LABEL_FONT
+    ws.cell(row=24, column=2, value="Assumptions!B29 (DPO)").font = MUTED_LABEL_FONT
+    ws.cell(row=25, column=2, value="Rec + Inv - Payables").font = MUTED_LABEL_FONT
+    ws.cell(row=26, column=2, value="NWC(t) - NWC(t-1) -> Active DCF dNWC").font = MUTED_LABEL_FONT
+    ws.cell(row=27, column=2, value="Legacy % of Incremental Sales Check").font = MUTED_LABEL_FONT
+    ws.cell(row=28, column=2, value="Row 26 minus Row 27").font = MUTED_LABEL_FONT
+
+    format_cell(ws.cell(row=22, column=3), f"=IF(ISNUMBER('Data Sheet'!{latest_hist_col}43), 'Data Sheet'!{latest_hist_col}43, 0)", acct_fmt, GREEN_LINK_FONT)
+    format_cell(ws.cell(row=23, column=3), f"=IF(ISNUMBER('Data Sheet'!{latest_hist_col}45), 'Data Sheet'!{latest_hist_col}45, 0)", acct_fmt, GREEN_LINK_FONT)
+    format_cell(ws.cell(row=24, column=3), f"=IF(ISNUMBER('Data Sheet'!{latest_hist_col}66), 'Data Sheet'!{latest_hist_col}66, 0)", acct_fmt, GREEN_LINK_FONT)
+    format_cell(ws.cell(row=25, column=3), "=C22+C23-C24", acct_fmt, BLACK_FORMULA_BOLD, fill=HIGHLIGHT_FILL, border=TOTAL_BORDER)
+
+    for i, (sc, fc, ac) in enumerate(zip(sc_cols, fc_cols, ac_cols)):
+        prev_sc = "C" if i == 0 else sc_cols[i - 1]
+        prev_sales_fc = f"Forecast!{latest_hist_col}5" if i == 0 else f"Forecast!{fc_cols[i - 1]}5"
+        format_cell(ws.cell(row=21, column=4 + i), f"=Forecast!{fc}5*Assumptions!$B$30", acct_fmt, BLACK_FORMULA_FONT)
+        format_cell(ws.cell(row=22, column=4 + i), f"=(Forecast!{fc}5*Assumptions!$B$27)/365", acct_fmt, BLACK_FORMULA_FONT)
+        format_cell(ws.cell(row=23, column=4 + i), f"=({sc}21*Assumptions!$B$28)/365", acct_fmt, BLACK_FORMULA_FONT)
+        format_cell(ws.cell(row=24, column=4 + i), f"=({sc}21*Assumptions!$B$29)/365", acct_fmt, BLACK_FORMULA_FONT)
+        format_cell(ws.cell(row=25, column=4 + i), f"={sc}22+{sc}23-{sc}24", acct_fmt, BLACK_FORMULA_BOLD, fill=HIGHLIGHT_FILL, border=TOTAL_BORDER)
+        format_cell(ws.cell(row=26, column=4 + i), f"={sc}25-{prev_sc}25", acct_fmt, BLACK_FORMULA_BOLD, fill=ACCENT_FILL)
+        format_cell(ws.cell(row=27, column=4 + i), f"=(Forecast!{fc}5-{prev_sales_fc})*Assumptions!{ac}13", acct_fmt, MUTED_LABEL_FONT)
+        format_cell(ws.cell(row=28, column=4 + i), f"={sc}26-{sc}27", acct_fmt, MUTED_LABEL_FONT)
+
+    autofit_columns(ws, min_col=1, max_col=3 + horizon)
+    return ws
+
+
+def _build_cf_forecast(
+    wb,
+    horizon: int = 10,
+    num_hist: int = 10,
+    latest_hist_col: str = "L",
+    latest_fy: int = 2026,
+    wacc_tax_row: int = 18,
+    currency: str = "INR",
+) -> openpyxl.worksheet.worksheet.Worksheet:
+    """Tab: CF_Forecast — Projected 10Y Cash Flow Statement deriving Closing Cash for BS_Forecast."""
+    ws = wb.create_sheet(title="CF_Forecast")
+    ws.views.sheetView[0].showGridLines = True
+    ws.freeze_panes = "D5"
+
+    is_inr = (currency or "INR").upper() == "INR"
+    unit_lbl = "₹ Cr" if is_inr else currency
+    acct_fmt = _acct_fmt(currency)
+    last_col_l = get_column_letter(3 + horizon)
+
+    ws.merge_cells(f"A1:{last_col_l}1")
+    ws["A1"].value = f"PROJECTED CASH FLOW STATEMENT ({horizon}-YEAR FORECAST, {unit_lbl})"
+    ws["A1"].font = TITLE_FONT
+    ws["A1"].fill = NAVY_FILL
+    ws["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws.row_dimensions[1].height = 28
+
+    ws.merge_cells(f"A2:{last_col_l}2")
+    ws["A2"].value = "Closing Cash & Bank Balances flows directly into BS_Forecast so Assets === Liabilities + Equity every forecast year."
+    ws["A2"].font = MUTED_LABEL_FONT
+    ws["A2"].fill = ACCENT_FILL
+    ws.row_dimensions[2].height = 18
+
+    ws.cell(row=4, column=1, value=f"Cash Flow Line Item ({unit_lbl})").font = HEADER_FONT
+    ws.cell(row=4, column=1).fill = NAVY_FILL
+    ws.cell(row=4, column=2, value="Source / Schedule Link").font = HEADER_FONT
+    ws.cell(row=4, column=2).fill = NAVY_FILL
+    c_base = ws.cell(row=4, column=3, value=f"FY{latest_fy} Base")
+    c_base.font = HEADER_FONT
+    c_base.fill = NAVY_FILL
+    c_base.alignment = Alignment(horizontal="center", vertical="center")
+    for i in range(horizon):
+        c = ws.cell(row=4, column=4 + i, value=f"FY{str(latest_fy + 1 + i)[-2:]}E")
+        c.font = HEADER_FONT
+        c.fill = DEEP_NAVY_FILL
+        c.alignment = Alignment(horizontal="center", vertical="center")
+
+    cf_cols = [get_column_letter(4 + i) for i in range(horizon)]
+    fc_cols = [get_column_letter(3 + num_hist + i) for i in range(horizon)]
+    sc_cols = [get_column_letter(4 + i) for i in range(horizon)]
+
+    # Base Closing Cash in C18
+    format_cell(ws.cell(row=18, column=3), f"=IF(ISNUMBER('Data Sheet'!{latest_hist_col}44), 'Data Sheet'!{latest_hist_col}44, 0)", acct_fmt, GREEN_LINK_BOLD, fill=HIGHLIGHT_FILL, border=TOTAL_BORDER)
+
+    cf_defs = [
+        (5, "Net Profit (PAT)", "Link: Forecast PAT", lambda cc, prev_c, fc, sc: f"=Forecast!{fc}15", acct_fmt, False),
+        (6, "(+) Depreciation & Amortization (D&A)", "Link: Forecast D&A", lambda cc, prev_c, fc, sc: f"=Forecast!{fc}9", acct_fmt, False),
+        (7, "(-) Increase in Trade Receivables", "Schedules Rec dChange", lambda cc, prev_c, fc, sc: f"=-(Schedules!{sc}22-Schedules!{prev_c}22)", acct_fmt, False),
+        (8, "(-) Increase in Inventories", "Schedules Inv dChange", lambda cc, prev_c, fc, sc: f"=-(Schedules!{sc}23-Schedules!{prev_c}23)", acct_fmt, False),
+        (9, "(+) Increase in Trade Payables", "Schedules Pay dChange", lambda cc, prev_c, fc, sc: f"=Schedules!{sc}24-Schedules!{prev_c}24", acct_fmt, False),
+        (10, "Cash Flow from Operating Activities (CFO)", "PAT + D&A - dNWC", lambda cc, prev_c, fc, sc: f"=SUM({cc}5:{cc}9)", acct_fmt, True),
+        (11, "(-) Capital Expenditures (CapEx)", "Link: Schedules CapEx", lambda cc, prev_c, fc, sc: f"=-Schedules!{sc}7", acct_fmt, False),
+        (12, "Cash Flow from Investing Activities (CFI)", "CapEx Outflow", lambda cc, prev_c, fc, sc: f"={cc}11", acct_fmt, True),
+        (13, "(+) Net Debt Issued / (Repaid)", "Link: Schedules Debt dChange", lambda cc, prev_c, fc, sc: f"=Schedules!{sc}14", acct_fmt, False),
+        (14, "(-) Dividends Paid", "Link: Forecast Dividends", lambda cc, prev_c, fc, sc: f"=-Forecast!{fc}19", acct_fmt, False),
+        (15, "Cash Flow from Financing Activities (CFF)", "Net Borrowing - Dividends", lambda cc, prev_c, fc, sc: f"={cc}13+{cc}14", acct_fmt, True),
+        (16, "Net Increase / (Decrease) in Cash", "CFO + CFI + CFF", lambda cc, prev_c, fc, sc: f"={cc}10+{cc}12+{cc}15", acct_fmt, True),
+        (17, "Opening Cash Balance", "Prior Closing Cash", lambda cc, prev_c, fc, sc: f"={prev_c}18", acct_fmt, False),
+        (18, "Closing Cash Balance (Links to BS_Forecast!)", "Opening + Net Cash Flow", lambda cc, prev_c, fc, sc: f"={cc}17+{cc}16", acct_fmt, True),
+        (19, "Memo: Unlevered FCFF Cross-Check", "EBIT*(1-T)+DA-CapEx-dNWC", lambda cc, prev_c, fc, sc: f"=Forecast!{fc}10*(1-WACC!$C${wacc_tax_row})+Forecast!{fc}9-Schedules!{sc}7-Schedules!{sc}26", acct_fmt, False),
+    ]
+    for r_i, lbl, note, fn, fmt, is_b in cf_defs:
+        style_row_header(ws.cell(row=r_i, column=1), lbl, is_bold=is_b, is_indent=(not is_b and r_i not in (5, 17, 19)))
+        ws.cell(row=r_i, column=2, value=note).font = MUTED_LABEL_FONT
+        for i, (cc, fc, sc) in enumerate(zip(cf_cols, fc_cols, sc_cols)):
+            prev_c = "C" if i == 0 else cf_cols[i - 1]
+            format_cell(
+                ws.cell(row=r_i, column=4 + i),
+                fn(cc, prev_c, fc, sc),
+                fmt,
+                BLACK_FORMULA_BOLD if is_b else BLACK_FORMULA_FONT,
+                fill=HIGHLIGHT_FILL if r_i in (10, 18) else (ACCENT_FILL if is_b else None),
+                border=TOTAL_BORDER if r_i in (10, 18) else DATA_BORDER,
+            )
+
+    autofit_columns(ws, min_col=1, max_col=3 + horizon)
+    return ws
+
+
+def _build_bs_forecast(
+    wb,
+    horizon: int = 10,
+    latest_hist_col: str = "L",
+    latest_fy: int = 2026,
+    currency: str = "INR",
+) -> openpyxl.worksheet.worksheet.Worksheet:
+    """Tab: BS_Forecast — Integrated 10Y Projected Balance Sheet where Assets === Liab + Equity (Check = 0)."""
+    ws = wb.create_sheet(title="BS_Forecast")
+    ws.views.sheetView[0].showGridLines = True
+    ws.freeze_panes = "D5"
+
+    is_inr = (currency or "INR").upper() == "INR"
+    unit_lbl = "₹ Cr" if is_inr else currency
+    acct_fmt = _acct_fmt(currency)
+    last_col_l = get_column_letter(3 + horizon)
+
+    ws.merge_cells(f"A1:{last_col_l}1")
+    ws["A1"].value = f"PROJECTED BALANCE SHEET ({horizon}-YEAR FORECAST, {unit_lbl}) — SELF-BALANCING TO ₹0.00"
+    ws["A1"].font = TITLE_FONT
+    ws["A1"].fill = NAVY_FILL
+    ws["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws.row_dimensions[1].height = 28
+
+    ws.merge_cells(f"A2:{last_col_l}2")
+    ws["A2"].value = "Cash balance comes exclusively from CF_Forecast; Balance Check (Row 24) MUST equal 0.00 across every forecast year."
+    ws["A2"].font = MUTED_LABEL_FONT
+    ws["A2"].fill = ACCENT_FILL
+    ws.row_dimensions[2].height = 18
+
+    ws.cell(row=4, column=1, value=f"Balance Sheet Line Item ({unit_lbl})").font = HEADER_FONT
+    ws.cell(row=4, column=1).fill = NAVY_FILL
+    ws.cell(row=4, column=2, value="Schedule / Link").font = HEADER_FONT
+    ws.cell(row=4, column=2).fill = NAVY_FILL
+    c_base = ws.cell(row=4, column=3, value=f"FY{latest_fy} Base")
+    c_base.font = HEADER_FONT
+    c_base.fill = NAVY_FILL
+    c_base.alignment = Alignment(horizontal="center", vertical="center")
+    for i in range(horizon):
+        c = ws.cell(row=4, column=4 + i, value=f"FY{str(latest_fy + 1 + i)[-2:]}E")
+        c.font = HEADER_FONT
+        c.fill = DEEP_NAVY_FILL
+        c.alignment = Alignment(horizontal="center", vertical="center")
+
+    bs_cols = [get_column_letter(4 + i) for i in range(horizon)]
+
+    ws.cell(row=5, column=1, value="ASSETS").font = SECTION_LABEL_FONT
+    for ci in range(1, 4 + horizon):
+        ws.cell(row=5, column=ci).fill = ACCENT_FILL
+
+    # Base FY26 Reconciled Assets & Liabilities in Col C
+    base_map = [
+        (6, "Net Block (PP&E)", "Schedules Net Block", "=Schedules!C9", False),
+        (7, "Capital Work-in-Progress (CWIP)", "Carried Forward", f"=IF(ISNUMBER('Data Sheet'!{latest_hist_col}41), 'Data Sheet'!{latest_hist_col}41, 0)", False),
+        (8, "Non-Operating Investments", "Carried Forward", f"=IF(ISNUMBER('Data Sheet'!{latest_hist_col}42), 'Data Sheet'!{latest_hist_col}42, 0)", False),
+        (9, "Trade Receivables (Debtors)", "Schedules DSO", "=Schedules!C22", False),
+        (10, "Inventories", "Schedules DIO", "=Schedules!C23", False),
+        (11, "Cash & Bank Balances", "CF_Forecast Closing Cash", "=CF_Forecast!C18", False),
+        (12, "Other Current & Non-Current Assets", "Reconciled Base Balance", f"=IF(ISNUMBER('Data Sheet'!{latest_hist_col}46), 'Data Sheet'!{latest_hist_col}46, 0)", False),
+        (13, "TOTAL ASSETS", "Sum of Assets", "=SUM(C6:C12)", True),
+    ]
+    for r_i, lbl, note, base_f, is_b in base_map:
+        style_row_header(ws.cell(row=r_i, column=1), lbl, is_bold=is_b)
+        ws.cell(row=r_i, column=2, value=note).font = MUTED_LABEL_FONT
+        format_cell(ws.cell(row=r_i, column=3), base_f, acct_fmt, BLACK_FORMULA_BOLD if is_b else GREEN_LINK_FONT, fill=HIGHLIGHT_FILL if is_b else None, border=TOTAL_BORDER if is_b else DATA_BORDER)
+
+    for i, bc in enumerate(bs_cols):
+        format_cell(ws.cell(row=6, column=4 + i), f"=Schedules!{bc}9", acct_fmt, GREEN_LINK_FONT)
+        format_cell(ws.cell(row=7, column=4 + i), "=C7", acct_fmt, BLACK_FORMULA_FONT)
+        format_cell(ws.cell(row=8, column=4 + i), "=C8", acct_fmt, BLACK_FORMULA_FONT)
+        format_cell(ws.cell(row=9, column=4 + i), f"=Schedules!{bc}22", acct_fmt, GREEN_LINK_FONT)
+        format_cell(ws.cell(row=10, column=4 + i), f"=Schedules!{bc}23", acct_fmt, GREEN_LINK_FONT)
+        format_cell(ws.cell(row=11, column=4 + i), f"=CF_Forecast!{bc}18", acct_fmt, GREEN_LINK_BOLD, fill=ACCENT_FILL)
+        format_cell(ws.cell(row=12, column=4 + i), "=C12", acct_fmt, BLACK_FORMULA_FONT)
+        format_cell(ws.cell(row=13, column=4 + i), f"=SUM({bc}6:{bc}12)", acct_fmt, BLACK_FORMULA_BOLD, fill=HIGHLIGHT_FILL, border=TOTAL_BORDER)
+
+    ws.cell(row=14, column=1, value="LIABILITIES & SHAREHOLDERS' EQUITY").font = SECTION_LABEL_FONT
+    for ci in range(1, 4 + horizon):
+        ws.cell(row=14, column=ci).fill = ACCENT_FILL
+
+    liab_base = [
+        (15, "Equity Share Capital", "Carried Forward", f"=IF(ISNUMBER('Data Sheet'!{latest_hist_col}33), 'Data Sheet'!{latest_hist_col}33, 0)", False),
+        (16, "Reserves & Retained Earnings", "Prior + PAT - Dividends", f"=IF(ISNUMBER('Data Sheet'!{latest_hist_col}35), 'Data Sheet'!{latest_hist_col}35-C15, IF(ISNUMBER('Data Sheet'!{latest_hist_col}34), 'Data Sheet'!{latest_hist_col}34, 0))", False),
+        (17, "Total Shareholders' Equity", "Share Cap + Reserves", "=C15+C16", True),
+        (18, "Non-Controlling Interest (NCI)", "Carried Forward", f"=IF(ISNUMBER('Data Sheet'!{latest_hist_col}39), 'Data Sheet'!{latest_hist_col}39, 0)", False),
+        (19, "Borrowings / Total Debt", "Schedules Closing Debt", "=Schedules!C15", False),
+        (20, "Trade Payables", "Schedules DPO", "=Schedules!C24", False),
+        (21, "Other Liabilities (excl. Debt & Payables)", "Reconciled Base Balance", "=IF(ISNUMBER('Data Sheet'!{lh}38), 'Data Sheet'!{lh}38-C19-C20, C13-C17-C18-C19-C20)".format(lh=latest_hist_col), False),
+        (22, "TOTAL LIABILITIES & EQUITY", "Equity + NCI + Debt + Payables + Other", "=C17+C18+C19+C20+C21", True),
+    ]
+    for r_i, lbl, note, base_f, is_b in liab_base:
+        style_row_header(ws.cell(row=r_i, column=1), lbl, is_bold=is_b)
+        ws.cell(row=r_i, column=2, value=note).font = MUTED_LABEL_FONT
+        format_cell(ws.cell(row=r_i, column=3), base_f, acct_fmt, BLACK_FORMULA_BOLD if is_b else GREEN_LINK_FONT, fill=HIGHLIGHT_FILL if is_b else None, border=TOTAL_BORDER if is_b else DATA_BORDER)
+
+    for i, bc in enumerate(bs_cols):
+        prev_c = "C" if i == 0 else bs_cols[i - 1]
+        format_cell(ws.cell(row=15, column=4 + i), "=C15", acct_fmt, BLACK_FORMULA_FONT)
+        format_cell(ws.cell(row=16, column=4 + i), f"={prev_c}16+CF_Forecast!{bc}5+CF_Forecast!{bc}14", acct_fmt, BLACK_FORMULA_FONT)
+        format_cell(ws.cell(row=17, column=4 + i), f"={bc}15+{bc}16", acct_fmt, BLACK_FORMULA_BOLD, fill=ACCENT_FILL)
+        format_cell(ws.cell(row=18, column=4 + i), "=C18", acct_fmt, BLACK_FORMULA_FONT)
+        format_cell(ws.cell(row=19, column=4 + i), f"=Schedules!{bc}15", acct_fmt, GREEN_LINK_FONT)
+        format_cell(ws.cell(row=20, column=4 + i), f"=Schedules!{bc}24", acct_fmt, GREEN_LINK_FONT)
+        format_cell(ws.cell(row=21, column=4 + i), "=C21", acct_fmt, BLACK_FORMULA_FONT)
+        format_cell(ws.cell(row=22, column=4 + i), f"={bc}17+{bc}18+{bc}19+{bc}20+{bc}21", acct_fmt, BLACK_FORMULA_BOLD, fill=HIGHLIGHT_FILL, border=TOTAL_BORDER)
+
+    style_row_header(ws.cell(row=24, column=1), "BALANCE CHECK (Total Assets - Total Liab & Eq)", is_bold=True)
+    ws.cell(row=24, column=2, value="Must equal 0.00 every year").font = MUTED_LABEL_FONT
+    style_row_header(ws.cell(row=25, column=1), "Balance Check Status", is_bold=True)
+    for ci in range(3, 4 + horizon):
+        cl = get_column_letter(ci)
+        format_cell(ws.cell(row=24, column=ci), f"={cl}13-{cl}22", acct_fmt, BLACK_FORMULA_BOLD, fill=PASS_FILL)
+        format_cell(ws.cell(row=25, column=ci), f'=IF(ABS({cl}24)<0.05, "OK", "CHECK")', "@", PASS_FONT, fill=PASS_FILL, align="center")
+
+    autofit_columns(ws, min_col=1, max_col=3 + horizon)
     return ws
 
 
@@ -1441,12 +1989,20 @@ def _build_intrinsic_growth(
     years_to_show = min(5, max(1, num_hist))
     hist_cols = [get_column_letter(3 + num_hist - years_to_show + i) for i in range(years_to_show)]
 
-    headers = [f"Fundamental Driver ({unit_lbl})"] + [f"=HistoricalFS!{c}4" for c in hist_cols] + ["Historical Average", "Historical Median"]
+    headers = [f"Fundamental Driver ({unit_lbl})"] + [f"=HistoricalFS!{c}4" for c in hist_cols] + ["Comparable Mean", "Comparable Median", "Comparable Yrs (n)"]
     for ci, h in enumerate(headers, start=1):
         c = ws.cell(row=5, column=ci, value=h)
         c.font = HEADER_FONT
-        c.fill = NAVY_FILL
+        c.fill = DEEP_NAVY_FILL if ci == len(headers) else NAVY_FILL
         c.alignment = Alignment(horizontal="left" if ci == 1 else "center", vertical="center")
+
+    hlp_st_idx = 5 + years_to_show
+    hlp_st_c = get_column_letter(hlp_st_idx)
+    hlp_en_c = get_column_letter(hlp_st_idx + years_to_show - 1)
+    for i, hc in enumerate(hist_cols):
+        ch = ws.cell(row=5, column=hlp_st_idx + i, value=f"Cmp_{hc}")
+        ch.font = MUTED_LABEL_FONT
+        ch.fill = ACCENT_FILL
 
     # Note: HistoricalFS Net Block=37, CWIP=38, Trade Rec=40, Inv=42, Cash=41, CA=45, CL=46, OtherLiab=33, CapEx=51, D&A=14, EBIT=15
     rows_def = [
@@ -1466,21 +2022,31 @@ def _build_intrinsic_growth(
     ]
 
     r_idx = 6
-    st_c = get_column_letter(2)
-    en_c = get_column_letter(1 + years_to_show)
     avg_col = 2 + years_to_show
     med_col = 3 + years_to_show
+    cnt_col = 4 + years_to_show
     for lbl, fn, fmt, is_b in rows_def:
         style_row_header(ws.cell(row=r_idx, column=1), lbl, is_bold=is_b)
         for i, hc in enumerate(hist_cols):
             lc = get_column_letter(2 + i)
             plc = get_column_letter(1 + i) if i > 0 else None
             format_cell(ws.cell(row=r_idx, column=2 + i), fn(hc, lc, plc, r_idx), fmt, BLACK_FORMULA_BOLD if is_b else BLACK_FORMULA_FONT)
-        format_cell(ws.cell(row=r_idx, column=avg_col), f'=IFERROR(AVERAGEIF({st_c}{r_idx}:{en_c}{r_idx}, "<>0"), "")', fmt, BLACK_FORMULA_BOLD)
-        format_cell(ws.cell(row=r_idx, column=med_col), f'=IFERROR(MEDIAN({st_c}{r_idx}:{en_c}{r_idx}), "")', fmt, BLACK_FORMULA_BOLD)
+            format_cell(
+                ws.cell(row=r_idx, column=hlp_st_idx + i),
+                f'=IF(AND(\'Data Sheet\'!{hc}$67=1,ISNUMBER({lc}{r_idx}),{lc}{r_idx}<>0), {lc}{r_idx}, "")',
+                fmt,
+                MUTED_LABEL_FONT,
+                fill=ACCENT_FILL,
+            )
+        format_cell(ws.cell(row=r_idx, column=avg_col), f'=IFERROR(AVERAGE({hlp_st_c}{r_idx}:{hlp_en_c}{r_idx}), "")', fmt, BLACK_FORMULA_BOLD)
+        format_cell(ws.cell(row=r_idx, column=med_col), f'=IFERROR(MEDIAN({hlp_st_c}{r_idx}:{hlp_en_c}{r_idx}), "")', fmt, BLACK_FORMULA_BOLD)
+        format_cell(ws.cell(row=r_idx, column=cnt_col), f'=COUNT({hlp_st_c}{r_idx}:{hlp_en_c}{r_idx})', '0" yrs"', MUTED_LABEL_FONT, align="center")
         r_idx += 1
 
-    autofit_columns(ws, min_col=1, max_col=9)
+    autofit_columns(ws, min_col=1, max_col=4 + years_to_show)
+    for h_ci in range(hlp_st_idx, hlp_st_idx + years_to_show):
+        ws.column_dimensions[get_column_letter(h_ci)].width = 10
+        ws.column_dimensions[get_column_letter(h_ci)].hidden = True
     return ws
 
 
@@ -1698,20 +2264,15 @@ def _build_dcf(
         c.fill = NAVY_FILL if i < 5 else DEEP_NAVY_FILL
         c.alignment = Alignment(horizontal="center", vertical="center")
 
-    nwc_formulas = []
-    for i in range(horizon):
-        prev_sales_col = latest_hist_col if i == 0 else cols_forecast[i - 1]
-        curr_sales_col = cols_forecast[i]
-        ac = get_column_letter(3 + i)
-        nwc_formulas.append(f"=(Forecast!{curr_sales_col}5-Forecast!{prev_sales_col}5)*Assumptions!{ac}13")
+    nwc_formulas = [f"=Schedules!{get_column_letter(4 + i)}26" for i in range(horizon)]
 
     fcff_rows = [
         (15, "Operating Profit (EBIT)", "Link: Forecast EBIT", [f"=Forecast!{fc}10" for fc in cols_forecast], acct_fmt, True),
         (16, "(-) Cash Taxes on EBIT", "Formula: EBIT * Tax", [f"={cp}15*WACC!$C${wacc_tax_row}" for cp in cols_proj], acct_fmt, False),
         (17, "NOPAT (EBIT * (1 - T))", "Formula: EBIT - Tax", [f"={cp}15-{cp}16" for cp in cols_proj], acct_fmt, True),
-        (18, "(+) Depreciation & Amortization (D&A)", "Link: Forecast D&A", [f"=Forecast!{fc}9" for fc in cols_forecast], acct_fmt, False),
-        (19, "(-) Capital Expenditures (CapEx)", "Link: CapEx % Sales", [f"=Forecast!{fc}5*Assumptions!{get_column_letter(3+i)}12" for i, fc in enumerate(cols_forecast)], acct_fmt, False),
-        (20, "(-) Investment in Net Working Capital (dNWC)", "Formula: dSales * NWC%", nwc_formulas, acct_fmt, False),
+        (18, "(+) Depreciation & Amortization (D&A)", "Link: PP&E Roll-Fwd", [f"=Forecast!{fc}9" for fc in cols_forecast], acct_fmt, False),
+        (19, "(-) Capital Expenditures (CapEx)", "Link: Schedules CapEx", [f"=Schedules!{get_column_letter(4 + i)}7" for i in range(horizon)], acct_fmt, False),
+        (20, "(-) Investment in Net Working Capital (dNWC)", "Link: Schedules DSO/DIO/DPO", nwc_formulas, acct_fmt, False),
         (21, "Full-Year Unlevered FCFF", "NOPAT + DA - CapEx - dNWC", [f"={cp}17+{cp}18-{cp}19-{cp}20" for cp in cols_proj], acct_fmt, True),
         (22, "Stub Scaling Factor", "Y1 = Stub; Y2+ = 1.0", ["=$C$7" if i == 0 else 1.0 for i in range(horizon)], NUM_FMT_FACTOR, False),
         (23, "Discount Period (t)", "Stub/2 then Stub+(k-2)+0.5", ['=IF($C$12="Mid-Year", $C$7/2, $C$7)' if i == 0 else f'=IF($C$12="Mid-Year", $C$7+{i-1}+0.5, $C$7+{i})' for i in range(horizon)], NUM_FMT_FACTOR, False),
@@ -2511,14 +3072,17 @@ def generate_financial_model_xlsx(
     num_hist = max(1, len(annual_list))
     latest_fy = annual_list[-1].get("fiscal_year") or 2026
 
-    # Build 12 tabs cleanly
+    # Build 15 tabs cleanly (including integrated Schedules, BS_Forecast, CF_Forecast)
     _, latest_hist_col = _build_data_sheet(wb, company, annual_list, quarterly_list, quote)
     _build_historical_fs(wb, annual_list, currency)
     _build_common_size(wb, num_years=num_hist)
     _build_ratio_analysis(wb, num_years=num_hist)
     _build_assumptions(wb, company, annual_list, fcf_growth_override=fcf_growth, projection_years=horizon)
+    _, wacc_tax_row, wacc_final_row, wacc_kd_row, wacc_ke_row = _build_wacc(wb, company, peers_list, quote=quote, wacc_override=wacc, latest_hist_col=latest_hist_col)
+    _build_schedules(wb, horizon=horizon, num_hist=num_hist, latest_hist_col=latest_hist_col, latest_fy=latest_fy, wacc_kd_row=wacc_kd_row, currency=currency)
     _build_forecast(wb, num_hist=num_hist, latest_hist_col=latest_hist_col, projection_years=horizon, latest_fy=latest_fy, currency=currency)
-    _, wacc_tax_row, wacc_final_row, _, wacc_ke_row = _build_wacc(wb, company, peers_list, quote=quote, wacc_override=wacc, latest_hist_col=latest_hist_col)
+    _build_cf_forecast(wb, horizon=horizon, num_hist=num_hist, latest_hist_col=latest_hist_col, latest_fy=latest_fy, wacc_tax_row=wacc_tax_row, currency=currency)
+    _build_bs_forecast(wb, horizon=horizon, latest_hist_col=latest_hist_col, latest_fy=latest_fy, currency=currency)
     _build_intrinsic_growth(wb, num_hist=num_hist, wacc_tax_row=wacc_tax_row, currency=currency)
     ws_comps, comps_px_ref, comps_med_row, comps_q25_row, comps_q75_row = _build_comps_val(
         wb, company, peers_list, num_hist=num_hist, latest_hist_col=latest_hist_col
@@ -2562,7 +3126,7 @@ def generate_financial_model_xlsx(
     if default_sheet and default_sheet in wb.worksheets:
         wb.remove(default_sheet)
 
-    # Order sheets logically: DCF -> Reverse DCF -> Comps_Val
+    # Order sheets logically: 3-Stmt Historical -> Assumptions -> Schedules/Forecast/BS/CF -> WACC/ROIC -> Valuation
     desired_order = [
         "Executive Summary",
         "Data Sheet",
@@ -2570,7 +3134,10 @@ def generate_financial_model_xlsx(
         "Common Size",
         "Ratio Analysis",
         "Assumptions",
+        "Schedules",
         "Forecast",
+        "BS_Forecast",
+        "CF_Forecast",
         "WACC",
         "Intrinsic Growth",
         "DCF",
