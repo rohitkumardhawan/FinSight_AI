@@ -60,6 +60,9 @@ def _fetch_yfinance_peer_info(symbol: str) -> Dict[str, Any]:
         tot_debt_yf = info.get("totalDebt")
         tot_cash_yf = info.get("totalCash")
         yf_ebitda = info.get("ebitda")
+        ni_common = info.get("netIncomeToCommon")
+        if pe_ratio is None and market_cap and ni_common and float(ni_common) > 0:
+            pe_ratio = float(market_cap) / float(ni_common)
 
         if (price is None or market_cap is None) and hasattr(t, "fast_info"):
             try:
@@ -167,6 +170,11 @@ def _extract_metrics_for_company(company: Company, periods: List[FinancialPeriod
         if not pe_ratio and price and lp.get("eps") and float(lp["eps"]) > 0:
             try:
                 pe_ratio = round(float(price) / float(lp["eps"]), 2)
+            except Exception:
+                pass
+        if not pe_ratio and market_cap and lp.get("net_income") and float(lp["net_income"]) > 0:
+            try:
+                pe_ratio = round(float(market_cap) / float(lp["net_income"]), 2)
             except Exception:
                 pass
         if not pe_ratio and lp.get("pe_ratio"):

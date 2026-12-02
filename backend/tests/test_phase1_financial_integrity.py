@@ -168,7 +168,7 @@ class ExcelFormulaEvaluator:
                         if isinstance(v, (int, float)) and not isinstance(v, bool):
                             total += float(v)
                 return total
-            if name_u in ("MEDIAN", "MIN", "MAX", "AVERAGE", "PERCENTILE.INC"):
+            if name_u in ("MEDIAN", "MIN", "MAX", "AVERAGE", "PERCENTILE.INC", "QUARTILE"):
                 nums = []
                 target = self._expand_range(args[0], sheet) if ":" in args[0] else [self._eval_expr(a, sheet) for a in args]
                 for v in target:
@@ -186,6 +186,8 @@ class ExcelFormulaEvaluator:
                 if name_u == "AVERAGE":
                     return sum(nums) / len(nums)
                 k = float(self._eval_expr(args[1], sheet))
+                if name_u == "QUARTILE":
+                    k = k / 4.0
                 pos = k * (len(nums) - 1)
                 lo = int(math.floor(pos))
                 hi = int(math.ceil(pos))
@@ -529,17 +531,29 @@ def test_excel_model_formulas_and_references_evaluate_cleanly():
         buf = generate_financial_model_xlsx(ap, periods, db)
         wb = openpyxl.load_workbook(buf, data_only=False)
 
-        assert len(wb.sheetnames) == 8
-        for nm in ("SharePrice", "DilutedShares", "MarketCap", "LatestCash", "LatestDebt", "FinalWACC", "DCFIntrinsicValue"):
+        assert wb.sheetnames == [
+            "Executive Summary",
+            "Data Sheet",
+            "HistoricalFS",
+            "Common Size",
+            "Ratio Analysis",
+            "Assumptions",
+            "Forecast",
+            "WACC",
+            "Intrinsic Growth",
+            "DCF",
+            "Comps_Val",
+        ]
+        for nm in ("SharePrice", "DilutedSharesCr", "MarketCapCr", "LatestCash", "LatestDebt", "FinalWACC", "DCFIntrinsicValue"):
             assert nm in wb.defined_names
 
-        # Check Row 46 label & Shares in Cr (95.92 Cr, NOT 959197790!)
-        assert wb["3-Statement Financials"]["A46"].value == "Total Liabilities"
-        assert abs(wb["3-Statement Financials"]["B9"].value - 95.92) < 0.05
-        assert abs(wb["3-Statement Financials"]["B8"].value - 2350.0) < 0.01
+        # Check Row 38 label on Data Sheet & Shares in Cr (95.92 Cr, NOT 959197790!)
+        assert wb["Data Sheet"]["A38"].value == "Total Liabilities"
+        assert abs(wb["Data Sheet"]["B9"].value - 95.92) < 0.05
+        assert abs(wb["Data Sheet"]["B8"].value - 2350.0) < 0.01
 
-        # 9 historical periods -> C..K on 3-Statement Financials & Assumptions & Forecast, Forecast projects in L..P!
-        ws_dcf = wb["WACC & DCF"]
+        # 9 historical periods -> C..K on Data Sheet / HistoricalFS / Forecast, Forecast projects in L..P!
+        ws_dcf = wb["DCF"]
         def _dcf_row(prefix: str) -> int:
             return next(r for r in range(1, ws_dcf.max_row + 1) if str(ws_dcf.cell(row=r, column=1).value or "").startswith(prefix))
 
@@ -550,18 +564,18 @@ def test_excel_model_formulas_and_references_evaluate_cleanly():
         r_nd = _dcf_row("(-) Net Debt")
         r_eq = _dcf_row("IMPLIED EQUITY VALUE")
         r_sh = _dcf_row("Diluted Shares Outstanding")
-        r_iv = _dcf_row("DCF INTRINSIC VALUE PER SHARE")
+        r_iv = _dcf_row("INTRINSIC VALUE PER SHARE")
         r_px = _dcf_row("Current Market Share Price")
 
-        assert ws_dcf[f"C{r_ebit}"].value == "='Assumptions & Forecast'!L22"
-        assert ws_dcf[f"C{r_cash}"].value == "='3-Statement Financials'!K54"  # Latest FY2026 cash, NOT C54!
-        assert ws_dcf[f"C{r_debt}"].value == "='3-Statement Financials'!K44"  # Latest FY2026 debt, NOT C44!
-        assert ws_dcf[f"C{r_sh}"].value == "='3-Statement Financials'!$B$9"
-        assert ws_dcf[f"C{r_px}"].value == "='3-Statement Financials'!$B$8"
-        assert wb["Executive Summary"]["B18"].value == "='3-Statement Financials'!$B$8"
-        assert "='3-Statement Financials'!$B$9" == wb["Executive Summary"]["B6"].value
+        assert ws_dcf[f"C{r_ebit}"].value == "=Forecast!L20"
+        assert ws_dcf[f"C{r_cash}"].value == "='Data Sheet'!K44"  # Latest FY2026 cash
+        assert ws_dcf[f"C{r_debt}"].value == "='Data Sheet'!K36"  # Latest FY2026 debt
+        assert ws_dcf[f"C{r_sh}"].value == "='Data Sheet'!$B$9"
+        assert ws_dcf[f"C{r_px}"].value == "='Data Sheet'!$B$8"
+        assert wb["Executive Summary"]["B18"].value == "='Data Sheet'!$B$8"
+        assert wb["Executive Summary"]["B6"].value == "='Data Sheet'!$B$9"
 
-        # Evaluate EVERY formula cell across all 8 tabs with zero errors
+        # Evaluate EVERY formula cell across all 11 tabs with zero errors
         ev = ExcelFormulaEvaluator(wb)
         eval_count = 0
         for sh_name in wb.sheetnames:
@@ -576,35 +590,43 @@ def test_excel_model_formulas_and_references_evaluate_cleanly():
                         if isinstance(res, str):
                             for bad in ("Err:522", "Err:509", "Err:508", "#VALUE!", "#REF!", "#NAME?", "#DIV/0!", "#NUM!", "#N/A"):
                                 assert bad not in res, f"Formula error {bad} at {sh_name}!{cell.coordinate}: {cell.value}"
-        assert eval_count > 350
+        assert eval_count > 400
 
         # Independently verify DCF Equity Bridge math inside Excel
-        ev_val = ev.eval_cell("WACC & DCF", f"C{r_ev}")
-        cash_val = ev.eval_cell("WACC & DCF", f"C{r_cash}")
-        debt_val = ev.eval_cell("WACC & DCF", f"C{r_debt}")
-        net_debt = ev.eval_cell("WACC & DCF", f"C{r_nd}")
-        eq_val = ev.eval_cell("WACC & DCF", f"C{r_eq}")
-        shares_val = ev.eval_cell("WACC & DCF", f"C{r_sh}")
-        iv_share = ev.eval_cell("WACC & DCF", f"C{r_iv}")
+        ev_val = ev.eval_cell("DCF", f"C{r_ev}")
+        cash_val = ev.eval_cell("DCF", f"C{r_cash}")
+        debt_val = ev.eval_cell("DCF", f"C{r_debt}")
+        net_debt = ev.eval_cell("DCF", f"C{r_nd}")
+        eq_val = ev.eval_cell("DCF", f"C{r_eq}")
+        shares_val = ev.eval_cell("DCF", f"C{r_sh}")
+        iv_share = ev.eval_cell("DCF", f"C{r_iv}")
         assert abs(net_debt - (debt_val - cash_val)) < 1e-6
         assert abs(eq_val - (ev_val - net_debt)) < 1e-6
         assert abs(iv_share - (eq_val / shares_val)) < 1e-6
         assert iv_share > 0
 
-        # Verify Balance Check & Comps calculate cleanly
-        assert ev.eval_cell("3-Statement Financials", "K59") == "OK"
+        # Bear < Base < Bull on DCF Sensitivity corners
+        dcf_bear = ev.eval_cell("DCF", "C50")
+        dcf_base = ev.eval_cell("DCF", "E48")
+        dcf_bull = ev.eval_cell("DCF", "G46")
+        assert dcf_bear < iv_share < dcf_bull
+        assert abs(dcf_base - iv_share) < 1e-3
+
+        # Verify Balance Check, Intrinsic Growth & Comps calculate cleanly
+        assert ev.eval_cell("HistoricalFS", "K57") == "OK"
+        assert ev.eval_cell("Intrinsic Growth", "F12") > 0
         comps_median_px = ev.eval_cell("Executive Summary", "B17")
         assert isinstance(comps_median_px, (int, float)) and comps_median_px > 0
 
-        # Verify small-cap (4 years) projects from col F (not empty col) and DCF bridge evaluates numerically
+        # Verify small-cap (4 years -> C..F, forecasts G..K) projects cleanly and DCF bridge evaluates numerically
         mic = companies["20MICRONS"]
         mic_periods = db.query(FinancialPeriod).filter(FinancialPeriod.company_id == mic.id).order_by(FinancialPeriod.fiscal_year.asc()).all()
         wb_mic = openpyxl.load_workbook(generate_financial_model_xlsx(mic, mic_periods, db), data_only=False)
         ev_mic = ExcelFormulaEvaluator(wb_mic)
-        assert ev_mic.eval_cell("Assumptions & Forecast", "G17") > 0
-        ws_mic_dcf = wb_mic["WACC & DCF"]
-        r_mic_iv = next(r for r in range(1, ws_mic_dcf.max_row + 1) if str(ws_mic_dcf.cell(row=r, column=1).value or "").startswith("DCF INTRINSIC VALUE PER SHARE"))
-        mic_iv = ev_mic.eval_cell("WACC & DCF", f"C{r_mic_iv}")
+        assert ev_mic.eval_cell("Forecast", "G15") > 0
+        ws_mic_dcf = wb_mic["DCF"]
+        r_mic_iv = next(r for r in range(1, ws_mic_dcf.max_row + 1) if str(ws_mic_dcf.cell(row=r, column=1).value or "").startswith("INTRINSIC VALUE PER SHARE"))
+        mic_iv = ev_mic.eval_cell("DCF", f"C{r_mic_iv}")
         assert isinstance(mic_iv, (int, float)) and mic_iv != 0
     finally:
         db.close()
@@ -644,13 +666,13 @@ def test_excel_unavailable_peers_show_na_instead_of_fake_numbers(monkeypatch):
         periods = db.query(FinancialPeriod).filter(FinancialPeriod.company_id == solo.id).all()
         wb = openpyxl.load_workbook(generate_financial_model_xlsx(solo, periods, db), data_only=False)
 
-        ws_comps = wb["Comps & Football Field"]
+        ws_comps = wb["Comps_Val"]
         assert "No sector peers available" in str(ws_comps["A6"].value)
-        assert ws_comps["C6"].value == "N/A"
-        # Evaluate entire workbook ensuring N/A propagates without #VALUE!/#DIV/0!
+        assert ws_comps["C6"].value is None
+        # Evaluate entire workbook ensuring blanks propagate cleanly without #VALUE!/#DIV/0!
         ev = ExcelFormulaEvaluator(wb)
-        assert ev.eval_cell("Comps & Football Field", "J10") == "N/A"
-        assert ev.eval_cell("Executive Summary", "B17") == "N/A"
+        assert ev.eval_cell("Comps_Val", "J10") == ""
+        assert ev.eval_cell("Executive Summary", "B17") == ""
     finally:
         db.close()
 

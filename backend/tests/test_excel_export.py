@@ -1,14 +1,17 @@
 """
-Tests for FinSight AI Institutional 8-Tab Excel Financial Model Exporter:
+Tests for FinSight AI Institutional 11-Tab Excel Financial Model Exporter:
 1. Generates FinSight_ASIANPAINT.NS_Financial_Model.xlsx & FinSight_INFY.NS_Financial_Model.xlsx
    via GET /api/companies/{ticker}/export/excel (and /export/xlsx).
 2. Audits every cell via pure-Python recursive formula evaluator (and soffice if installed):
    - ZERO cells contain Err:522, Err:509, Err:508, #NAME?, #REF!, #DIV/0!, #VALUE!, #N/A, or circular refs.
    - ZERO non-formula text labels start with "=".
-3. Validates 10-12Y data integrity (including FY2022 populated), exact FY2026 EBIT & PAT reconciliation
-   (no double-subtracted D&A + Minority Interest line), blank None for missing COGS / CA / CL
-   (never fake 100% Gross Margin or 0.00x Current Ratio), Total Liabilities != Total Assets in FY17-FY21,
-   NCI + Balance Check = "OK", complete Peer names (e.g. "Grasim Industries Limited") & >80% metrics.
+3. Validates all 7 requirements:
+   - Full 10Y history (FY2017-FY2026 incl. FY2022) + quarterly block & populated Shares/EPS/Share Capital/Reserves.
+   - Exact FY2026 EBIT (5607.19 Cr) & Net Income (4325.35 Cr) tie-out (no double-subtracted D&A + Minority Interest).
+   - Balance Check == "OK" all years & FY26 Current Ratio = CA / CL (~2.21x).
+   - DCF incremental dNWC & Bear (DCF!C50) < Base (DCF!C37) < Bull (DCF!G46).
+   - Zero "N/A" in WACC Peer Betas & Comps_Val 25th/75th Percentiles (QUARTILE).
+   - Quant Verdict & Shareholding Pattern Summary on Executive Summary.
 4. Formula injection defense and custom DCF query overrides (fcf_growth, wacc, terminal_growth, projection_years).
 """
 
@@ -44,13 +47,16 @@ from tests.test_phase1_financial_integrity import ExcelFormulaEvaluator
 
 EXPECTED_TABS = [
     "Executive Summary",
-    "3-Statement Financials",
+    "Data Sheet",
+    "HistoricalFS",
     "Common Size",
     "Ratio Analysis",
-    "Assumptions & Forecast",
-    "WACC & DCF",
-    "Comps & Football Field",
-    "Ownership & Verdict",
+    "Assumptions",
+    "Forecast",
+    "WACC",
+    "Intrinsic Growth",
+    "DCF",
+    "Comps_Val",
 ]
 
 BAD_TOKENS = ("Err:522", "Err:509", "Err:508", "#NAME?", "#REF!", "#DIV/0!", "#VALUE!", "#NUM!", "#N/A")
@@ -284,6 +290,7 @@ def _seed_full_12y_models(db):
                 "eps": round(pat / (95.85 * 1e7), 2),
                 "shares_outstanding": 95.85 * 1e7,
                 "total_assets": ta,
+                "share_capital": 95.92 * 1e7,
                 "total_equity": eq,
                 "total_liabilities": tl,
                 "total_debt": debt,
@@ -334,6 +341,7 @@ def _seed_full_12y_models(db):
                 "eps": round(pat / (95.85 * 1e7), 2),
                 "shares_outstanding": 95.85 * 1e7,
                 "total_assets": ta,
+                "share_capital": 95.92 * 1e7,
                 "total_equity": eq,
                 "minority_interest": nci,
                 "total_liabilities": tl,
@@ -411,6 +419,7 @@ def _seed_full_12y_models(db):
                 "eps": round(pat / (415.0 * 1e7), 2),
                 "shares_outstanding": 415.0 * 1e7,
                 "total_assets": ta,
+                "share_capital": 95.92 * 1e7,
                 "total_equity": eq,
                 "total_liabilities": ta - eq,
                 "total_debt": debt,
@@ -577,53 +586,109 @@ def test_excel_export_asianpaint_and_infy_full_reconciliation():
             assert "FinSight_ASIANPAINT.NS_Financial_Model.xlsx" in r_ap.headers.get("content-disposition", "")
             wb_ap, ev_ap = _audit_workbook(r_ap.content)
 
-            ws_fs = wb_ap["3-Statement Financials"]
-            years_headers = [ws_fs.cell(row=14, column=c).value for c in range(3, 15)]
+            ws_data = wb_ap["Data Sheet"]
+            ws_fs = wb_ap["HistoricalFS"]
+            years_headers = [
+                ev_ap.eval_cell("HistoricalFS", f"{get_column_letter(c)}14")
+                for c in range(3, 15)
+                if ws_data.cell(row=14, column=c).value and str(ws_data.cell(row=14, column=c).value).startswith("FY")
+            ]
+            assert len(years_headers) >= 10
+            assert years_headers[0] == "FY2017" and years_headers[-1] == "FY2026"
             assert "FY2022" in years_headers
             fy22_col = get_column_letter(3 + years_headers.index("FY2022"))
             fy20_col = get_column_letter(3 + years_headers.index("FY2020"))
             fy26_col = get_column_letter(3 + years_headers.index("FY2026"))
 
-            # FY2022 non-empty
-            assert ev_ap.eval_cell("3-Statement Financials", f"{fy22_col}16") > 0
+            # FY2022 non-empty & Diluted Shares / EPS / Share Capital / Reserves populated in Data Sheet
+            assert ev_ap.eval_cell("HistoricalFS", f"{fy22_col}16") > 0
+            assert ws_data[f"{fy26_col}29"].value > 0  # Diluted Shares
+            assert ws_data[f"{fy26_col}30"].value > 0  # Diluted EPS
+            assert ws_data[f"{fy26_col}33"].value > 0  # Share Capital
+            assert ws_data[f"{fy26_col}34"].value > 0  # Reserves & Surplus (= Equity - Share Capital)
+
             # FY2026 EBIT == 5607.19 Cr and Net Income == 4325.35 Cr (exact reconciliation, no double-subtracted D&A)
-            assert abs(ev_ap.eval_cell("3-Statement Financials", f"{fy26_col}25") - 5607.19) < 0.05
-            assert abs(ev_ap.eval_cell("3-Statement Financials", f"{fy26_col}33") - 4325.35) < 0.05
+            assert abs(ev_ap.eval_cell("HistoricalFS", f"{fy26_col}25") - 5607.19) < 0.05
+            assert abs(ev_ap.eval_cell("HistoricalFS", f"{fy26_col}32") - 4325.35) < 0.05
 
-            # Missing COGS in FY2020 stays None (not 0), and Gross Margin stays blank ""
-            assert ws_fs[f"{fy20_col}18"].value is None
-            assert ev_ap.eval_cell("3-Statement Financials", f"{fy20_col}20") == ""
+            # Missing COGS in FY2020 stays None on Data Sheet and blank "" on HistoricalFS (so Gross Margin stays "")
+            assert ws_data[f"{fy20_col}17"].value is None
+            assert ev_ap.eval_cell("HistoricalFS", f"{fy20_col}18") == ""
+            assert ev_ap.eval_cell("HistoricalFS", f"{fy20_col}20") == ""
 
-            # FY2017-FY2021 Total Liabilities != Total Assets & Balance Check == OK across ALL years
+            # ALL years: Total Liabilities != Total Assets & Balance Check == OK
             for c_i in range(3, 3 + len(years_headers)):
                 cl = get_column_letter(c_i)
-                tot_liab = ev_ap.eval_cell("3-Statement Financials", f"{cl}46")
-                tot_assets = ev_ap.eval_cell("3-Statement Financials", f"{cl}56")
+                tot_liab = ev_ap.eval_cell("HistoricalFS", f"{cl}44")
+                tot_assets = ev_ap.eval_cell("HistoricalFS", f"{cl}54")
                 assert tot_liab != tot_assets, f"Total Liabilities copied Total Assets at {cl}"
-                assert ev_ap.eval_cell("3-Statement Financials", f"{cl}59") == "OK"
+                assert ev_ap.eval_cell("HistoricalFS", f"{cl}57") == "OK"
 
-            # Peer table populates full company names & >80% metrics
-            ws_comps = wb_ap["Comps & Football Field"]
+            # Current Ratio FY26 = CA / CL ~ 2.21x (within [1.5, 3.0])
+            ws_rat = wb_ap["Ratio Analysis"]
+            cr_row = next(r for r in range(1, ws_rat.max_row + 1) if ws_rat.cell(row=r, column=1).value == "Current Ratio (x)")
+            fy26_cr = ev_ap.eval_cell("Ratio Analysis", f"{fy26_col}{cr_row}")
+            assert 1.5 <= fy26_cr <= 3.0, f"Unexpected FY26 Current Ratio: {fy26_cr}"
+
+            # DCF Row 11 uses incremental dNWC & Bear < Base < Bull
+            ws_dcf = wb_ap["DCF"]
+            assert "(Forecast!" in str(ws_dcf["C11"].value) and "*Assumptions!" in str(ws_dcf["C11"].value)
+            dcf_bear = ev_ap.eval_cell("DCF", "C50")
+            dcf_base = ev_ap.eval_cell("DCF", "C37")
+            dcf_bull = ev_ap.eval_cell("DCF", "G46")
+            assert dcf_bear < dcf_base < dcf_bull
+            assert ev_ap.eval_cell("Executive Summary", "F7") == dcf_bear
+            assert ev_ap.eval_cell("Executive Summary", "F8") == dcf_base
+            assert ev_ap.eval_cell("Executive Summary", "F9") == dcf_bull
+
+            # WACC Peer Betas zero "N/A"
+            ws_wacc = wb_ap["WACC"]
+            for r in range(6, 20):
+                lbl_w = str(ws_wacc.cell(row=r, column=1).value or "")
+                if lbl_w.startswith("Peer Median"):
+                    med_beta = ev_ap.eval_cell("WACC", f"H{r}")
+                    assert isinstance(med_beta, (int, float)) and med_beta > 0
+                    break
+                if ws_wacc.cell(row=r, column=7).value is not None:
+                    assert ws_wacc.cell(row=r, column=7).value != "N/A"
+                    assert ws_wacc.cell(row=r, column=8).value != "N/A"
+
+            # Peer table populates full company names, >80% metrics, & numeric QUARTILEs (no "N/A")
+            ws_comps = wb_ap["Comps_Val"]
             peer_names = [ws_comps.cell(row=r, column=1).value for r in range(6, 9)]
             assert "Grasim Industries Limited" in peer_names
             assert "GRASIM.NS" not in peer_names
             non_empty_metrics = 0
             total_metric_cells = 0
             for r in range(6, 9):
-                for c_i in (3, 4, 9, 11, 12, 13, 14):  # Price, MCap, EBITDA Margin %, EV/EBITDA, P/E, P/B, ROE %
+                for c_i in (3, 4, 11, 12, 13, 14, 15):  # Price, MCap, EV/EBITDA, P/E, P/B, ROE %, EBITDA Margin %
                     total_metric_cells += 1
-                    res = ev_ap.eval_cell("Comps & Football Field", f"{get_column_letter(c_i)}{r}")
+                    res = ev_ap.eval_cell("Comps_Val", f"{get_column_letter(c_i)}{r}")
+                    assert res != "N/A"
                     if isinstance(res, (int, float)):
                         non_empty_metrics += 1
             assert (non_empty_metrics / total_metric_cells) > 0.80
+
+            r_75 = next(r for r in range(6, ws_comps.max_row + 1) if ws_comps.cell(row=r, column=1).value == "75th Percentile")
+            r_25 = next(r for r in range(6, ws_comps.max_row + 1) if ws_comps.cell(row=r, column=1).value == "25th Percentile")
+            assert isinstance(ev_ap.eval_cell("Comps_Val", f"L{r_75}"), float)
+            assert isinstance(ev_ap.eval_cell("Comps_Val", f"L{r_25}"), float)
+
+            # Quant Verdict & Shareholding Summary on Executive Summary
+            ws_exec = wb_ap["Executive Summary"]
+            assert ws_exec["A29"].value == "4. QUANTITATIVE VERDICT & MODEL RATING"
+            assert isinstance(ws_exec["B30"].value, (int, float))
+            assert ws_exec["A37"].value == "5. SHAREHOLDING PATTERN SUMMARY"
+            assert isinstance(ws_exec["B38"].value, (int, float))
 
             # 2. INFY.NS via /export/excel
             r_infy = client.get("/api/companies/INFY.NS/export/excel")
             assert r_infy.status_code == 200
             assert "FinSight_INFY.NS_Financial_Model.xlsx" in r_infy.headers.get("content-disposition", "")
             wb_infy, ev_infy = _audit_workbook(r_infy.content)
-            assert wb_infy["3-Statement Financials"]["B6"].value == "INFY.NS"
-            assert ev_infy.eval_cell("WACC & DCF", "C56") > 0
+            assert wb_infy["Data Sheet"]["B5"].value == "Infosys Limited"
+            assert wb_infy["Data Sheet"]["B6"].value == "INFY.NS"
+            assert ev_infy.eval_cell("DCF", "C37") > 0
 
             # 3. Custom overrides via /export/xlsx alias
             r_ov = client.get("/api/companies/ASIANPAINT.NS/export/xlsx", params={
@@ -634,7 +699,7 @@ def test_excel_export_asianpaint_and_infy_full_reconciliation():
             })
             assert r_ov.status_code == 200
             wb_ov, _ = _audit_workbook(r_ov.content)
-            assert abs(wb_ov["Assumptions & Forecast"]["C6"].value - 0.145) < 1e-4
+            assert abs(wb_ov["Assumptions"]["C6"].value - 0.145) < 1e-4
     finally:
         app.dependency_overrides.clear()
         db.close()
