@@ -91,13 +91,25 @@ def calculate_debt_to_equity(total_debt: Optional[float], total_equity: Optional
         return None
     return round(total_debt / total_equity, 4)
 
-def calculate_net_debt(total_debt: Optional[float], cash_and_equivalents: Optional[float]) -> float:
+def calculate_net_debt(
+    total_debt: Optional[float],
+    cash_and_equivalents: Optional[float],
+    short_term_investments: Optional[float] = None,
+    current_marketable_securities: Optional[float] = None,
+    lease_liabilities: Optional[float] = None,
+) -> float:
     """
-    Net Debt = (Total Debt or 0.0) - (Cash and Equivalents or 0.0)
+    Net Debt = (Total Debt + Non-Duplicated Leases) - (Cash & Equivalents + ST Investments + Marketable Securities).
     Unified institutional standard across Balance Sheet, DCF Equity Bridge, Ratios, and Peer Comparison.
     """
     debt = float(total_debt or 0.0)
-    cash = float(cash_and_equivalents or 0.0)
+    if lease_liabilities is not None and float(lease_liabilities) > 0 and debt == 0.0:
+        debt += float(lease_liabilities)
+    cash = (
+        float(cash_and_equivalents or 0.0)
+        + float(short_term_investments or 0.0)
+        + float(current_marketable_securities or 0.0)
+    )
     return round(debt - cash, 2)
 
 def calculate_ev_to_ebitda(

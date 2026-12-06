@@ -456,8 +456,13 @@ def get_or_fetch_company_analysis(
                     if p.get("non_current_assets") is None and tot_assets is not None and curr_assets is not None:
                         p["non_current_assets"] = round(tot_assets - curr_assets, 2)
                     # Unified Net Debt: dynamically calculate on-the-fly across all cached records
-                    if tot_debt is not None or cash is not None:
-                        p["net_debt"] = calculate_net_debt(tot_debt, cash)
+                    if tot_debt is not None or cash is not None or p.get("short_term_investments") is not None:
+                        p["net_debt"] = calculate_net_debt(
+                            tot_debt,
+                            cash,
+                            short_term_investments=p.get("short_term_investments"),
+                            current_marketable_securities=p.get("current_marketable_securities"),
+                        )
                     if p.get("net_working_capital") is None and curr_assets is not None and curr_liab is not None:
                         p["net_working_capital"] = round(curr_assets - curr_liab, 2)
                     if tot_equity is not None:
@@ -1119,11 +1124,13 @@ def _is_default_dcf_request(req: Optional[DCFRequest]) -> bool:
         req.growth_rate is None
         and req.wacc is None
         and req.terminal_growth_rate is None
-        and (req.projection_years in (None, 5))
+        and req.projection_years is None
         and req.free_cash_flow is None
         and req.net_debt is None
         and req.shares_outstanding is None
         and req.current_price is None
+        and req.terminal_roe is None
+        and req.payout_ratio is None
     )
 
 
@@ -1726,7 +1733,16 @@ def get_company_ratios(
             eb = mj.get("operating_income") if mj.get("operating_income") is not None else mj.get("ebit")
             ebitda = eb + abs(mj.get("depreciation_amortization") or 0.0)
         fcf = mj.get("free_cash_flow")
-        nd = calculate_net_debt(mj.get("total_debt"), mj.get("cash_and_equivalents")) if (mj.get("total_debt") is not None or mj.get("cash_and_equivalents") is not None) else mj.get("net_debt")
+        nd = (
+            calculate_net_debt(
+                mj.get("total_debt"),
+                mj.get("cash_and_equivalents"),
+                short_term_investments=mj.get("short_term_investments"),
+                current_marketable_securities=mj.get("current_marketable_securities"),
+            )
+            if (mj.get("total_debt") is not None or mj.get("cash_and_equivalents") is not None or mj.get("short_term_investments") is not None)
+            else mj.get("net_debt")
+        )
 
         # Period Market Cap ONLY from live_mcap on latest annual OR historical share_price * shares
         hist_mcap = None

@@ -45,8 +45,8 @@ def test_dcf_default_calculation():
     assert data["wacc"] > 0
     assert data["terminal_growth_rate"] > 0
     
-    # Check 5-year projections
-    assert len(data["projected_periods"]) == 5
+    # Check 10-year 2-stage projections for Non-BFSI default
+    assert len(data["projected_periods"]) == 10
     for p in data["projected_periods"]:
         assert p["year"] >= 1
         assert p["projected_fcf"] > 0
@@ -185,7 +185,10 @@ def test_report_preview_endpoint():
     assert data["currency"] == "INR"
     assert data["current_price"] > 0
     assert data["dcf_intrinsic_value"] > 0
-    assert data["rating_stance"] in ["OVERWEIGHT / BUY", "NEUTRAL / HOLD", "UNDERWEIGHT / SELL"]
+    assert data["rating_stance"] in [
+        "OVERWEIGHT / BUY", "NEUTRAL / HOLD", "UNDERWEIGHT / SELL",
+        "BUY", "HOLD", "SELL", "STRONG BUY", "STRONG SELL",
+    ]
     assert len(data["thesis"]) > 100
     assert len(data["financials_preview"]) >= 3
     assert data["dcf_summary"]["enterprise_value"]

@@ -279,15 +279,66 @@ STATEMENT_MONETARY_FIELDS = [
     "revenue", "cost_of_revenue", "gross_profit", "operating_expenses",
     "operating_income", "other_income", "ebit", "depreciation_amortization",
     "ebitda", "interest_expense", "profit_before_tax", "tax_expense",
-    "net_income", "eps", "total_assets", "current_assets",
-    "cash_and_equivalents", "receivables", "inventory", "other_current_assets",
+    "net_income", "eps", "dividends_paid", "total_assets", "current_assets",
+    "cash_and_equivalents", "short_term_investments", "current_marketable_securities",
+    "receivables", "inventory", "other_current_assets",
     "net_ppe", "investments", "other_non_current_assets", "non_current_assets",
-    "total_liabilities", "current_liabilities", "trade_payables", "total_debt",
-    "other_liabilities", "minority_interest", "total_equity", "net_debt", "net_working_capital",
+    "total_liabilities", "current_liabilities", "trade_payables",
+    "short_term_debt", "long_term_debt", "lease_liabilities", "total_debt",
+    "other_liabilities", "minority_interest", "common_stock_equity",
+    "share_capital", "retained_earnings", "total_equity", "net_debt", "net_working_capital",
     "invested_capital", "operating_cash_flow", "capital_expenditure",
     "investing_cash_flow", "financing_cash_flow", "net_change_in_cash",
     "free_cash_flow"
 ]
+
+
+def _extract_bs_components(balance_sheet: Optional[pd.DataFrame], dt: Any) -> Dict[str, Optional[float]]:
+    """
+    Shared Yahoo Balance Sheet extractor for Cash, Short-Term Investments, Debt/Leases,
+    and Common Equity so annual and quarterly periods stay strictly aligned without double-counting.
+    """
+    pure_cash = _get_metric_val(balance_sheet, ["Cash And Cash Equivalents", "Cash Financial"], dt)
+    cash_and_sti = _get_metric_val(balance_sheet, ["Cash Cash Equivalents And Short Term Investments"], dt)
+    other_sti = _get_metric_val(
+        balance_sheet,
+        ["Other Short Term Investments", "Short Term Investments", "Marketable Securities", "Current Marketable Securities"],
+        dt,
+    )
+    if pure_cash is not None:
+        cash = pure_cash
+        if other_sti is None and cash_and_sti is not None and cash_and_sti > pure_cash:
+            other_sti = round(cash_and_sti - pure_cash, 2)
+    else:
+        cash = cash_and_sti
+        other_sti = None
+
+    st_debt = _get_metric_val(balance_sheet, ["Current Debt", "Current Debt And Capital Lease Obligation"], dt)
+    lt_debt = _get_metric_val(balance_sheet, ["Long Term Debt", "Long Term Debt And Capital Lease Obligation"], dt)
+    lease_liab = _get_metric_val(balance_sheet, ["Capital Lease Obligations", "Total Capital Lease Obligations", "Long Term Capital Lease Obligation"], dt)
+    total_debt = _get_metric_val(balance_sheet, ["Total Debt", "Long Term Debt And Capital Lease Obligation", "Long Term Debt"], dt)
+    if total_debt is None and (st_debt is not None or lt_debt is not None or lease_liab is not None):
+        total_debt = round((st_debt or 0.0) + (lt_debt or 0.0) + (lease_liab or 0.0), 2)
+
+    minority_interest = _get_metric_val(balance_sheet, ["Minority Interest"], dt)
+    common_equity = _get_metric_val(balance_sheet, ["Common Stock Equity", "Stockholders Equity"], dt)
+    share_capital = _get_metric_val(balance_sheet, ["Common Stock", "Capital Stock", "Share Issued"], dt)
+    retained_earnings = _get_metric_val(balance_sheet, ["Retained Earnings", "Other Equity Interest"], dt)
+    total_equity = _get_metric_val(balance_sheet, ["Stockholders Equity", "Common Stock Equity"], dt)
+
+    return {
+        "cash": cash,
+        "short_term_investments": other_sti,
+        "short_term_debt": st_debt,
+        "long_term_debt": lt_debt,
+        "lease_liabilities": lease_liab,
+        "total_debt": total_debt,
+        "minority_interest": minority_interest,
+        "common_stock_equity": common_equity,
+        "share_capital": share_capital,
+        "retained_earnings": retained_earnings,
+        "total_equity": total_equity,
+    }
 
 
 def get_sec_edgar_annual_periods(symbol: str, existing_years: set[int]) -> List[FinancialPeriodRecord]:
@@ -497,8 +548,10 @@ def fetch_company_data(symbol: str) -> ParsedCompanyDataset:
     def _fetch_price_hist(sym: str) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
         try:
-            hist = yf.Ticker(sym).history(period="5y", interval="1mo")
+            # Use period='max' sliced [-61:] so system clock skew never yields empty 5y history
+            hist = yf.Ticker(sym).history(period="max", interval="1mo")
             if hist is not None and not hist.empty:
+                hist = hist.iloc[-61:]
                 for idx, row in hist.iterrows():
                     dt_str = idx.strftime("%Y-%m-%d") if hasattr(idx, "strftime") else str(idx)
                     close_px = float(row.get("Close", 0))
@@ -723,12 +776,14 @@ def fetch_company_data(symbol: str) -> ParsedCompanyDataset:
         # Extract Balance Sheet metrics
         total_assets = _get_metric_val(balance_sheet, ["Total Assets"], dt)
         current_assets = _get_metric_val(balance_sheet, ["Current Assets"], dt)
-        cash = _get_metric_val(balance_sheet, ["Cash And Cash Equivalents", "Cash Cash Equivalents And Short Term Investments", "Cash Financial"], dt)
+        bs_comp = _extract_bs_components(balance_sheet, dt)
+        cash = bs_comp["cash"]
+        other_sti = bs_comp["short_term_investments"]
         receivables = _get_metric_val(balance_sheet, ["Accounts Receivable", "Receivables", "Gross Accounts Receivable"], dt)
         inventory = _get_metric_val(balance_sheet, ["Inventory"], dt)
         other_curr_assets = _get_metric_val(balance_sheet, ["Other Current Assets", "Prepaid Assets"], dt)
         if other_curr_assets is None and current_assets is not None:
-            sub = (cash or 0.0) + (receivables or 0.0) + (inventory or 0.0)
+            sub = (cash or 0.0) + (other_sti or 0.0) + (receivables or 0.0) + (inventory or 0.0)
             if current_assets > sub:
                 other_curr_assets = round(current_assets - sub, 2)
 
@@ -748,14 +803,17 @@ def fetch_company_data(symbol: str) -> ParsedCompanyDataset:
         total_liab = _get_metric_val(balance_sheet, ["Total Liabilities Net Minority Interest", "Total Liabilities"], dt)
         current_liab = _get_metric_val(balance_sheet, ["Current Liabilities"], dt)
         payables = _get_metric_val(balance_sheet, ["Accounts Payable", "Payables", "Other Payable"], dt)
-        total_debt = _get_metric_val(balance_sheet, ["Total Debt", "Long Term Debt And Capital Lease Obligation", "Long Term Debt"], dt)
+        total_debt = bs_comp["total_debt"]
         other_liab = _get_metric_val(balance_sheet, ["Other Non Current Liabilities", "Other Current Liabilities"], dt)
         if other_liab is None and total_liab is not None and current_liab is not None:
             other_liab = round(max(0.0, total_liab - current_liab), 2)
 
-        minority_interest = _get_metric_val(balance_sheet, ["Minority Interest"], dt)
-        total_equity = _get_metric_val(balance_sheet, ["Stockholders Equity", "Common Stock Equity"], dt)
-        net_debt = calculate_net_debt(total_debt, cash)
+        minority_interest = bs_comp["minority_interest"]
+        total_equity = bs_comp["total_equity"]
+        net_debt = calculate_net_debt(total_debt, cash, short_term_investments=other_sti)
+        dividends_paid = _get_metric_val(cashflow, ["Cash Dividends Paid", "Common Stock Dividend Paid"], dt)
+        if dividends_paid is not None:
+            dividends_paid = abs(dividends_paid)
         nwc = _get_metric_val(balance_sheet, ["Working Capital"], dt)
         if nwc is None and current_assets is not None and current_liab is not None:
             nwc = round(current_assets - current_liab, 2)
@@ -799,12 +857,15 @@ def fetch_company_data(symbol: str) -> ParsedCompanyDataset:
             tax_expense=tax_exp,
             net_income=net_inc,
             eps=eps,
+            shares_outstanding=float(shares_outstanding) if (dt == sorted_dates[-1] and shares_outstanding) else None,
+            dividends_paid=dividends_paid,
             share_price=float(current_price) if (dt == sorted_dates[-1] and current_price) else None,
             pe_ratio=float(trailing_pe) if (dt == sorted_dates[-1] and trailing_pe) else None,
             opm_pct=opm,
             total_assets=total_assets,
             current_assets=current_assets,
             cash_and_equivalents=cash,
+            short_term_investments=other_sti,
             receivables=receivables,
             inventory=inventory,
             other_current_assets=other_curr_assets,
@@ -815,9 +876,15 @@ def fetch_company_data(symbol: str) -> ParsedCompanyDataset:
             total_liabilities=total_liab,
             current_liabilities=current_liab,
             trade_payables=payables,
+            short_term_debt=bs_comp["short_term_debt"],
+            long_term_debt=bs_comp["long_term_debt"],
+            lease_liabilities=bs_comp["lease_liabilities"],
             total_debt=total_debt,
             other_liabilities=other_liab,
             minority_interest=minority_interest,
+            common_stock_equity=bs_comp["common_stock_equity"],
+            share_capital=bs_comp["share_capital"],
+            retained_earnings=bs_comp["retained_earnings"],
             total_equity=total_equity,
             net_debt=net_debt,
             net_working_capital=nwc,
@@ -893,12 +960,14 @@ def fetch_company_data(symbol: str) -> ParsedCompanyDataset:
             # Balance Sheet
             total_assets_q = _get_metric_val(q_balance_sheet, ["Total Assets"], q_dt)
             current_assets_q = _get_metric_val(q_balance_sheet, ["Current Assets"], q_dt)
-            cash_q = _get_metric_val(q_balance_sheet, ["Cash And Cash Equivalents", "Cash Cash Equivalents And Short Term Investments", "Cash Financial"], q_dt)
+            bs_comp_q = _extract_bs_components(q_balance_sheet, q_dt)
+            cash_q = bs_comp_q["cash"]
+            other_sti_q = bs_comp_q["short_term_investments"]
             receivables_q = _get_metric_val(q_balance_sheet, ["Accounts Receivable", "Receivables", "Gross Accounts Receivable"], q_dt)
             inventory_q = _get_metric_val(q_balance_sheet, ["Inventory"], q_dt)
             other_curr_assets_q = _get_metric_val(q_balance_sheet, ["Other Current Assets", "Prepaid Assets"], q_dt)
             if other_curr_assets_q is None and current_assets_q is not None:
-                sub_q = (cash_q or 0.0) + (receivables_q or 0.0) + (inventory_q or 0.0)
+                sub_q = (cash_q or 0.0) + (other_sti_q or 0.0) + (receivables_q or 0.0) + (inventory_q or 0.0)
                 if current_assets_q > sub_q:
                     other_curr_assets_q = round(current_assets_q - sub_q, 2)
 
@@ -918,14 +987,14 @@ def fetch_company_data(symbol: str) -> ParsedCompanyDataset:
             total_liab_q = _get_metric_val(q_balance_sheet, ["Total Liabilities Net Minority Interest", "Total Liabilities"], q_dt)
             current_liab_q = _get_metric_val(q_balance_sheet, ["Current Liabilities"], q_dt)
             payables_q = _get_metric_val(q_balance_sheet, ["Accounts Payable", "Payables", "Other Payable"], q_dt)
-            total_debt_q = _get_metric_val(q_balance_sheet, ["Total Debt", "Long Term Debt And Capital Lease Obligation", "Long Term Debt"], q_dt)
+            total_debt_q = bs_comp_q["total_debt"]
             other_liab_q = _get_metric_val(q_balance_sheet, ["Other Non Current Liabilities", "Other Current Liabilities"], q_dt)
             if other_liab_q is None and total_liab_q is not None and current_liab_q is not None:
                 other_liab_q = round(max(0.0, total_liab_q - current_liab_q), 2)
 
-            minority_interest_q = _get_metric_val(q_balance_sheet, ["Minority Interest"], q_dt)
-            total_equity_q = _get_metric_val(q_balance_sheet, ["Stockholders Equity", "Common Stock Equity"], q_dt)
-            net_debt_q = calculate_net_debt(total_debt_q, cash_q)
+            minority_interest_q = bs_comp_q["minority_interest"]
+            total_equity_q = bs_comp_q["total_equity"]
+            net_debt_q = calculate_net_debt(total_debt_q, cash_q, short_term_investments=other_sti_q)
             nwc_q = _get_metric_val(q_balance_sheet, ["Working Capital"], q_dt)
             if nwc_q is None and current_assets_q is not None and current_liab_q is not None:
                 nwc_q = round(current_assets_q - current_liab_q, 2)
@@ -992,6 +1061,7 @@ def fetch_company_data(symbol: str) -> ParsedCompanyDataset:
                 total_assets=total_assets_q,
                 current_assets=current_assets_q,
                 cash_and_equivalents=cash_q,
+                short_term_investments=other_sti_q,
                 receivables=receivables_q,
                 inventory=inventory_q,
                 other_current_assets=other_curr_assets_q,
@@ -1002,9 +1072,15 @@ def fetch_company_data(symbol: str) -> ParsedCompanyDataset:
                 total_liabilities=total_liab_q,
                 current_liabilities=current_liab_q,
                 trade_payables=payables_q,
+                short_term_debt=bs_comp_q["short_term_debt"],
+                long_term_debt=bs_comp_q["long_term_debt"],
+                lease_liabilities=bs_comp_q["lease_liabilities"],
                 total_debt=total_debt_q,
                 other_liabilities=other_liab_q,
                 minority_interest=minority_interest_q,
+                common_stock_equity=bs_comp_q["common_stock_equity"],
+                share_capital=bs_comp_q["share_capital"],
+                retained_earnings=bs_comp_q["retained_earnings"],
                 total_equity=total_equity_q,
                 net_debt=net_debt_q,
                 net_working_capital=nwc_q,
@@ -1078,7 +1154,12 @@ def fetch_company_data(symbol: str) -> ParsedCompanyDataset:
                     sp = scr_by_yr.get(ap.fiscal_year)
                     if not sp or ap is sp:
                         continue
-                    for fld in ("operating_expenses", "depreciation_amortization", "ebitda", "interest_expense", "profit_before_tax", "tax_expense", "net_income", "total_equity", "total_debt", "total_assets", "operating_cash_flow"):
+                    for fld in (
+                        "operating_expenses", "depreciation_amortization", "ebitda", "interest_expense",
+                        "profit_before_tax", "tax_expense", "net_income", "total_equity",
+                        "common_stock_equity", "share_capital", "retained_earnings",
+                        "dividend_payout_pct", "total_debt", "total_assets", "operating_cash_flow"
+                    ):
                         if getattr(ap, fld, None) is None and getattr(sp, fld, None) is not None:
                             setattr(ap, fld, getattr(sp, fld))
                 if len(annual_p) >= 6 or screener_periods:
@@ -1190,6 +1271,15 @@ def fetch_company_data(symbol: str) -> ParsedCompanyDataset:
         "current_price": current_price,
         "trailing_pe": trailing_pe,
         "market_cap": market_cap,
+        "beta": info.get("beta"),
+        "priceToBook": info.get("priceToBook"),
+        "bookValue": info.get("bookValue"),
+        "payoutRatio": info.get("payoutRatio"),
+        "returnOnEquity": info.get("returnOnEquity"),
+        "netIncomeToCommon": info.get("netIncomeToCommon"),
+        "trailingAnnualDividendRate": info.get("trailingAnnualDividendRate"),
+        "dividendRate": info.get("dividendRate"),
+        "dividendYield": info.get("dividendYield"),
         "recommendationKey": info.get("recommendationKey"),
         "numberOfAnalystOpinions": info.get("numberOfAnalystOpinions"),
         "targetMeanPrice": info.get("targetMeanPrice"),

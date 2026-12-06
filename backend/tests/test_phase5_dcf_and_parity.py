@@ -257,3 +257,167 @@ def test_cross_tab_dcf_fair_value_parity_between_analysis_recommendation_and_dcf
     finally:
         app.dependency_overrides.clear()
         invalidate_company_caches("INFY.NS")
+
+
+def test_bfsi_pb_sanity_check_adjusts_inflated_common_equity():
+    """Fix 1: P/B & BVPS sanity check (>25% divergence) adjusts inflated consolidated BV to Common Equity."""
+    bank = Company(
+        id=3001,
+        symbol="HDFCBANK.NS",
+        ticker="HDFCBANK.NS",
+        company_name="HDFC Bank Limited",
+        currency="INR",
+        sector="Financial Services",
+        industry="Banks - Regional",
+        metadata_json={
+            "quote": {
+                "current_price": 862.10,
+                "market_cap": 1330642.7 * 1e7,
+                "shares_outstanding": 1543.49 * 1e7,
+                "priceToBook": 2.1834,
+                "bookValue": 394.84,
+                "payoutRatio": 0.2404,
+                "netIncomeToCommon": 80102.1 * 1e7,
+                "beta": 0.343,  # Broken Yahoo beta < 0.35 triggers sector fallback 0.90
+            }
+        },
+    )
+    periods = [
+        FinancialPeriod(
+            company_id=3001,
+            fiscal_year=yr,
+            fiscal_period=f"FY{yr}",
+            statement_type="annual_combined",
+            metrics_json={
+                "revenue": rev * 1e7,
+                "net_income": ni * 1e7,
+                "total_equity": eq * 1e7,
+                "common_stock_equity": eq * 1e7,
+                "share_price": 862.10,
+            },
+        )
+        for yr, rev, ni, eq in [
+            (2023, 120537, 49545, 291220),
+            (2024, 198693, 62266, 694733),
+            (2025, 237151, 67351, 767689),
+            (2026, 249562, 70479, 816740),
+        ]
+    ]
+    dcf = calculate_dcf(bank, periods, None)
+    assert dcf.valuation_model == "EXCESS_RETURN_BANK"
+    assert dcf.beta_used == 0.90
+    assert dcf.beta_source == "sector_fallback"
+    assert dcf.rf_rate == 0.068
+    assert dcf.erp == 0.055
+    assert 590_000 * 1e7 <= dcf.book_equity_base <= 625_000 * 1e7
+    assert 0.13 <= dcf.roe_assumed <= 0.17
+    assert dcf.payout_ratio == 0.2404
+    assert dcf.turnaround_mode is False
+
+
+def test_bfsi_turnaround_guardrail_yesbank():
+    """Fix 2: Low-ROE bank (< Ke) fades linearly upward with TV = 0 when terminal ROE <= Ke."""
+    bank = Company(
+        id=3002,
+        symbol="YESBANK.NS",
+        ticker="YESBANK.NS",
+        company_name="Yes Bank Limited",
+        currency="INR",
+        sector="Financial Services",
+        industry="Banks - Regional",
+        metadata_json={
+            "quote": {
+                "current_price": 17.73,
+                "market_cap": 55657.2 * 1e7,
+                "payoutRatio": 0.0,
+            }
+        },
+    )
+    periods = [
+        FinancialPeriod(
+            company_id=3002,
+            fiscal_year=2025,
+            fiscal_period="FY2025",
+            statement_type="annual_combined",
+            metrics_json={"revenue": 16830 * 1e7, "net_income": 2447 * 1e7, "total_equity": 47832 * 1e7},
+        ),
+        FinancialPeriod(
+            company_id=3002,
+            fiscal_year=2026,
+            fiscal_period="FY2026",
+            statement_type="annual_combined",
+            metrics_json={"revenue": 18437 * 1e7, "net_income": 3512 * 1e7, "total_equity": 51158 * 1e7},
+        ),
+    ]
+    dcf = calculate_dcf(bank, periods, None)
+    assert dcf.valuation_model == "EXCESS_RETURN_BANK"
+    assert dcf.beta_used == 1.10
+    assert dcf.turnaround_mode is True
+    assert dcf.terminal_value == 0.0
+    assert dcf.terminal_roe > dcf.roe_assumed
+    assert dcf.terminal_roe <= dcf.cost_of_equity
+    assert 10.0 <= dcf.intrinsic_value <= 18.0
+
+
+def test_non_bfsi_10y_2stage_fade_and_net_debt_bridge():
+    """Fixes 3, 4, 5: Sector beta fallback (0.65), 10Y 2-stage FCF fade, and Cash+ST Inv net debt bridge."""
+    co = Company(
+        id=3003,
+        symbol="ASIANPAINT.NS",
+        ticker="ASIANPAINT.NS",
+        company_name="Asian Paints Limited",
+        currency="INR",
+        sector="Basic Materials",
+        industry="Specialty Chemicals",
+        metadata_json={
+            "quote": {
+                "current_price": 2576.3,
+                "market_cap": 246929.2 * 1e7,
+                "beta": 0.29,  # Broken Yahoo beta < 0.35 -> sector fallback 0.65
+            }
+        },
+    )
+    periods = [
+        FinancialPeriod(
+            company_id=3003,
+            fiscal_year=2016,
+            fiscal_period="FY2016",
+            statement_type="annual_combined",
+            metrics_json={"revenue": 14271 * 1e7, "free_cash_flow": 1441 * 1e7},
+        ),
+        FinancialPeriod(
+            company_id=3003,
+            fiscal_year=2026,
+            fiscal_period="FY2026",
+            statement_type="annual_combined",
+            metrics_json={
+                "revenue": 35541 * 1e7,
+                "net_income": 4325 * 1e7,
+                "free_cash_flow": 5601 * 1e7,
+                "total_debt": 3929 * 1e7,
+                "lease_liabilities": 1636 * 1e7,  # Already inside total_debt, must NOT double-count
+                "cash_and_equivalents": 673 * 1e7,
+                "short_term_investments": 7929 * 1e7,
+                "interest_expense": 227 * 1e7,
+                "profit_before_tax": 6003 * 1e7,
+                "tax_expense": 1609 * 1e7,
+            },
+        ),
+    ]
+    dcf = calculate_dcf(co, periods, None)
+    assert dcf.valuation_model == "FCFF_DCF"
+    assert dcf.projection_years == 10
+    assert dcf.stage1_years == 5
+    assert dcf.terminal_growth_rate == 0.055
+    assert dcf.beta_used == 0.65
+    assert dcf.beta_source == "sector_fallback"
+    assert dcf.rf_rate == 0.068
+    assert dcf.erp == 0.055
+    assert len(dcf.projected_periods) == 10
+    assert dcf.projected_periods[0].growth_rate == dcf.growth_rate
+    assert dcf.projected_periods[4].growth_rate == dcf.growth_rate
+    assert dcf.projected_periods[9].growth_rate == dcf.terminal_growth_rate
+    # Net Debt = 3929 - (673 + 7929) = -4673 Cr (no lease double-count)
+    assert abs(dcf.net_debt - (-4673 * 1e7)) < 1e6
+    assert 1450.0 <= dcf.intrinsic_value <= 1900.0
+

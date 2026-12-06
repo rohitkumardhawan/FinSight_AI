@@ -294,9 +294,12 @@ def fetch_screener_10y_periods(symbol: str) -> List[FinancialPeriodRecord]:
 
             equity_cap_cr = d.get("equity capital")
             reserves_cr = d.get("reserves")
+            share_capital = round(equity_cap_cr * 1e7, 2) if equity_cap_cr is not None else None
+            retained_earnings = round(reserves_cr * 1e7, 2) if reserves_cr is not None else None
             tot_equity = None
             if equity_cap_cr is not None or reserves_cr is not None:
                 tot_equity = round(((equity_cap_cr or 0.0) + (reserves_cr or 0.0)) * 1e7, 2)
+            div_payout_pct = d.get("dividend payout %")
 
             # Screener's "Total Liabilities" row includes Equity Capital + Reserves (= Total Assets).
             # True Total Liabilities (excluding Equity) = Borrowings + Other Liabilities (or Assets - Equity - MI).
@@ -365,7 +368,11 @@ def fetch_screener_10y_periods(symbol: str) -> List[FinancialPeriodRecord]:
                 total_debt=tot_debt,
                 other_liabilities=other_liab,
                 minority_interest=min_int,
+                common_stock_equity=tot_equity,
+                share_capital=share_capital,
+                retained_earnings=retained_earnings,
                 total_equity=tot_equity,
+                dividend_payout_pct=div_payout_pct,
                 net_ppe=net_ppe,
                 investments=investments,
                 operating_cash_flow=cfo,

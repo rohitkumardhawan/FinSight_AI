@@ -33,6 +33,8 @@ class FinancialPeriodRecord(BaseModel):
     tax_rate_pct: Optional[float] = None
     net_income: Optional[float] = None
     eps: Optional[float] = None
+    shares_outstanding: Optional[float] = None
+    dividends_paid: Optional[float] = None
     
     # Market & Valuation metrics
     pe_ratio: Optional[float] = None
@@ -49,6 +51,8 @@ class FinancialPeriodRecord(BaseModel):
     total_assets: Optional[float] = None
     current_assets: Optional[float] = None
     cash_and_equivalents: Optional[float] = None
+    short_term_investments: Optional[float] = None
+    current_marketable_securities: Optional[float] = None
     receivables: Optional[float] = None
     inventory: Optional[float] = None
     other_current_assets: Optional[float] = None
@@ -59,9 +63,15 @@ class FinancialPeriodRecord(BaseModel):
     total_liabilities: Optional[float] = None
     current_liabilities: Optional[float] = None
     trade_payables: Optional[float] = None
+    short_term_debt: Optional[float] = None
+    long_term_debt: Optional[float] = None
+    lease_liabilities: Optional[float] = None
     total_debt: Optional[float] = None
     other_liabilities: Optional[float] = None
     minority_interest: Optional[float] = None
+    common_stock_equity: Optional[float] = None
+    share_capital: Optional[float] = None
+    retained_earnings: Optional[float] = None
     total_equity: Optional[float] = None
     net_debt: Optional[float] = None
     net_working_capital: Optional[float] = None
