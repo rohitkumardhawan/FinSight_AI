@@ -81,6 +81,7 @@ class SensitivityMatrix(BaseModel):
     wacc_rates: List[float]
     terminal_growth_rates: List[float]
     matrix: List[List[Optional[float]]]
+    col_axis_type: str = "terminal_growth"
 
 
 class DCFResponse(BaseModel):
@@ -856,8 +857,15 @@ def _compute_bank_excess_return_dcf(
             f"(ROE_term <= Ke={wacc * 100:.2f}%)."
         )
 
-    def _eval_bank(disc_rate: float, tg_rate: float) -> tuple[List[ProjectedPeriod], float, float, float, float]:
-        t_roe, _ = _resolve_term_roe(disc_rate)
+    def _eval_bank(
+        disc_rate: float,
+        tg_rate: float,
+        term_roe_override: Optional[float] = None,
+    ) -> tuple[List[ProjectedPeriod], float, float, float, float]:
+        if term_roe_override is not None:
+            t_roe = round(max(0.02, min(0.30, term_roe_override)), 4)
+        else:
+            t_roe, _ = _resolve_term_roe(disc_rate)
         periods_out: List[ProjectedPeriod] = []
         pv_er = 0.0
         bv_t = book_equity_0
@@ -901,17 +909,34 @@ def _compute_bank_excess_return_dcf(
     upside_downside_pct = round(((intrinsic_value - current_price) / current_price) * 100.0, 2) if current_price > 0 else 0.0
 
     wacc_rates = [round(wacc + delta, 4) for delta in [-0.02, -0.01, 0.0, 0.01, 0.02]]
-    tg_rates = [round(terminal_growth + delta, 4) for delta in [-0.01, -0.005, 0.0, 0.005, 0.01]]
-    matrix_rows: List[List[Optional[float]]] = []
-    for w in wacc_rates:
-        row: List[Optional[float]] = []
-        for tg in tg_rates:
-            if w < tg + 0.015 - 1e-6:
-                row.append(None)
-                continue
-            _, _, _, _, eq_s = _eval_bank(w, tg)
-            row.append(max(0.01, round(eq_s / safe_shares, 2)))
-        matrix_rows.append(row)
+    if is_turnaround:
+        # In turnaround mode TV=0 when ROE_term <= Ke, so sensitivity varies Terminal ROE vs Ke
+        col_rates = [round(max(0.02, min(0.30, base_term_roe + delta)), 4) for delta in [-0.02, -0.01, 0.0, 0.01, 0.02]]
+        col_axis_type = "terminal_roe"
+        matrix_rows: List[List[Optional[float]]] = []
+        for w in wacc_rates:
+            row: List[Optional[float]] = []
+            for tr_col in col_rates:
+                if w < terminal_growth + 0.015 - 1e-6:
+                    row.append(None)
+                    continue
+                _, _, _, _, eq_s = _eval_bank(w, terminal_growth, term_roe_override=tr_col)
+                row.append(max(0.01, round(eq_s / safe_shares, 2)))
+            matrix_rows.append(row)
+        tg_rates = col_rates
+    else:
+        tg_rates = [round(terminal_growth + delta, 4) for delta in [-0.01, -0.005, 0.0, 0.005, 0.01]]
+        col_axis_type = "terminal_growth"
+        matrix_rows = []
+        for w in wacc_rates:
+            row = []
+            for tg in tg_rates:
+                if w < tg + 0.015 - 1e-6:
+                    row.append(None)
+                    continue
+                _, _, _, _, eq_s = _eval_bank(w, tg)
+                row.append(max(0.01, round(eq_s / safe_shares, 2)))
+            matrix_rows.append(row)
 
     implied_bv_growth = round(roe_start * (1.0 - payout_ratio), 4)
     return DCFResponse(
@@ -940,6 +965,7 @@ def _compute_bank_excess_return_dcf(
             wacc_rates=wacc_rates,
             terminal_growth_rates=tg_rates,
             matrix=matrix_rows,
+            col_axis_type=col_axis_type,
         ),
         valuation_model="EXCESS_RETURN_BANK",
         cost_of_equity=round(wacc, 4),

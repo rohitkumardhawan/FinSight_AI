@@ -50,10 +50,31 @@ export function getUnitLabel(currency?: string | null): string {
  * - For INR: Divide by 1e7 (Crores) and display as ₹XX,XXX.XX Cr
  * - For USD / others: Auto B (>= 1e9), M (>= 1e6)
  */
+/**
+ * Formats INR values already expressed in Crores cleanly:
+ * - >= 1,00,000 Cr -> ₹X.XXL Cr (e.g., ₹1.42L Cr, ₹6.09L Cr)
+ * - < 1,00,000 Cr  -> ₹XX,XXX.XX Cr
+ */
+export function formatCompactCr(valueInCrores: number, showUnit: boolean = true): string {
+  if (!Number.isFinite(valueInCrores)) return '—';
+  const isNegative = valueInCrores < 0;
+  const absCr = Math.abs(valueInCrores);
+  const prefix = isNegative ? '-' : '';
+  if (absCr >= 100000) {
+    const inLakhCr = (absCr / 100000).toFixed(2);
+    return showUnit ? `${prefix}₹${inLakhCr}L Cr` : `${prefix}₹${inLakhCr}L`;
+  }
+  const formatted = absCr.toLocaleString('en-IN', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  return showUnit ? `${prefix}₹${formatted} Cr` : `${prefix}₹${formatted}`;
+}
+
 export function formatFinancialValue(
   value: number | string | null | undefined,
   currency?: string | null,
-  options?: { showUnit?: boolean }
+  options?: { showUnit?: boolean; compact?: boolean }
 ): string {
   if (value === null || value === undefined || value === '') return '—';
   const num = typeof value === 'number' ? value : parseFloat(value);
@@ -62,17 +83,20 @@ export function formatFinancialValue(
   const cur = (currency || '').trim().toUpperCase();
   const symbol = getCurrencySymbol(cur);
   const showUnit = options?.showUnit !== false;
+  const compact = options?.compact === true;
 
   // INR: Convert raw Rupees to Crores (1 Cr = 1e7)
   if (cur === 'INR') {
+    const inCrores = num / 1e7;
+    if (compact) {
+      return formatCompactCr(inCrores, showUnit);
+    }
     const isNegative = num < 0;
-    const absVal = Math.abs(num);
-    const inCrores = absVal / 1e7;
-    const formatted = inCrores.toLocaleString('en-IN', {
+    const prefix = isNegative ? '-' : '';
+    const formatted = Math.abs(inCrores).toLocaleString('en-IN', {
       minimumFractionDigits: 2,
       maximumFractionDigits: 2,
     });
-    const prefix = isNegative ? '-' : '';
     return showUnit ? `${prefix}${symbol}${formatted} Cr` : `${prefix}${symbol}${formatted}`;
   }
 

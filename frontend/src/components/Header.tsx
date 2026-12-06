@@ -61,6 +61,10 @@ export const Header: React.FC<HeaderProps> = ({
   const searchContainerRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const searchCacheRef = useRef<Map<string, CompanySearchResult[]>>(new Map());
+  const inFlightSearchRef = useRef<Map<string, Promise<CompanySearchResult[]>>>(new Map());
+  const resultsForQueryRef = useRef<string>('');
+  const searchTermRef = useRef<string>('');
+  searchTermRef.current = searchTerm;
 
   // Reset selectedIndex to 0 when results update
   useEffect(() => {
@@ -151,6 +155,7 @@ export const Header: React.FC<HeaderProps> = ({
       }));
       setRecentCompanies(mapped);
       if (!searchTerm.trim()) {
+        resultsForQueryRef.current = '';
         setResults(mapped);
       }
     } catch {
@@ -158,11 +163,46 @@ export const Header: React.FC<HeaderProps> = ({
     }
   };
 
+  // Deduplicated search fetcher shared by debounced autocomplete and Enter submit
+  const fetchSearchResults = (rawQuery: string): Promise<CompanySearchResult[]> => {
+    const trimmed = rawQuery.trim();
+    const cacheKey = trimmed.toLowerCase();
+    if (searchCacheRef.current.has(cacheKey)) {
+      return Promise.resolve(searchCacheRef.current.get(cacheKey)!);
+    }
+    const existing = inFlightSearchRef.current.get(cacheKey);
+    if (existing) {
+      return existing;
+    }
+
+    const promise = (async () => {
+      try {
+        const res = await fetch(`${API_BASE}/companies/search?q=${encodeURIComponent(trimmed)}&limit=15`);
+        if (res.ok) {
+          const data = await res.json();
+          if (Array.isArray(data)) {
+            searchCacheRef.current.set(cacheKey, data);
+            return data;
+          }
+        }
+      } catch (err) {
+        console.warn('Live ticker search error:', err);
+      } finally {
+        inFlightSearchRef.current.delete(cacheKey);
+      }
+      return [];
+    })();
+
+    inFlightSearchRef.current.set(cacheKey, promise);
+    return promise;
+  };
+
   // 2. Debounced (250ms) Live Search with Instant In-Memory Cache (<50ms)
   useEffect(() => {
     const trimmed = searchTerm.trim();
 
     if (trimmed.length < 2) {
+      resultsForQueryRef.current = '';
       if (recentCompanies.length > 0) {
         setResults(recentCompanies);
       }
@@ -172,13 +212,16 @@ export const Header: React.FC<HeaderProps> = ({
 
     const cacheKey = trimmed.toLowerCase();
 
-    // 2a. Instant cache or local index hit (<15ms)
+    // 2a. Instant cache hit (<15ms)
     if (searchCacheRef.current.has(cacheKey)) {
+      resultsForQueryRef.current = cacheKey;
       setResults(searchCacheRef.current.get(cacheKey)!);
       setIsSearching(false);
       return;
     }
 
+    // Show provisional local matches while typing, but mark resultsForQueryRef empty until live query resolves
+    resultsForQueryRef.current = '';
     const localHits = recentCompanies.filter((c) =>
       c.symbol.toLowerCase().includes(cacheKey) ||
       c.name.toLowerCase().includes(cacheKey)
@@ -192,17 +235,11 @@ export const Header: React.FC<HeaderProps> = ({
 
     const timer = setTimeout(async () => {
       try {
-        const query = encodeURIComponent(trimmed);
-        const res = await fetch(`${API_BASE}/companies/search?q=${query}&limit=15`);
-        if (res.ok) {
-          const data = await res.json();
-          if (!isCancelled && Array.isArray(data)) {
-            searchCacheRef.current.set(cacheKey, data);
-            setResults(data);
-          }
+        const data = await fetchSearchResults(trimmed);
+        if (!isCancelled) {
+          resultsForQueryRef.current = cacheKey;
+          setResults(data);
         }
-      } catch (err) {
-        console.warn('Live ticker search error:', err);
       } finally {
         if (!isCancelled) {
           setIsSearching(false);
@@ -215,6 +252,52 @@ export const Header: React.FC<HeaderProps> = ({
       clearTimeout(timer);
     };
   }, [searchTerm, recentCompanies]);
+
+  const handleEnterKeySearch = async () => {
+    const trimmed = searchTermRef.current.trim();
+    if (!trimmed) {
+      if (results.length > 0 && searchOpen) {
+        const target = results[selectedIndex >= 0 && selectedIndex < results.length ? selectedIndex : 0];
+        if (target) handleSelect(target);
+      }
+      return;
+    }
+
+    const cacheKey = trimmed.toLowerCase();
+    // Only navigate immediately if live results already match the exact current query string
+    if (!isSearching && resultsForQueryRef.current === cacheKey && results.length > 0) {
+      const target = results[selectedIndex >= 0 && selectedIndex < results.length ? selectedIndex : 0];
+      if (target) {
+        handleSelect(target);
+        return;
+      }
+    }
+
+    // Otherwise wait for the live search request to resolve for this exact query before navigating
+    setIsSearching(true);
+    try {
+      const liveResults = await fetchSearchResults(trimmed);
+      if (searchTermRef.current.trim().toLowerCase() !== cacheKey) {
+        return;
+      }
+      resultsForQueryRef.current = cacheKey;
+      setResults(liveResults);
+      if (liveResults.length > 0) {
+        handleSelect(liveResults[0]);
+      } else if (trimmed.length >= 2) {
+        const upperSym = trimmed.toUpperCase();
+        const fallbackSym = upperSym.includes('.') ? upperSym : `${upperSym}.NS`;
+        handleSelect({
+          symbol: fallbackSym,
+          name: fallbackSym,
+          exchange: 'NSE',
+          currency: 'INR',
+        });
+      }
+    } finally {
+      setIsSearching(false);
+    }
+  };
 
   const handleSelect = (item: CompanySearchResult) => {
     const sym = item.symbol;
@@ -314,11 +397,8 @@ export const Header: React.FC<HeaderProps> = ({
                       setSelectedIndex((prev) => (prev - 1 + results.length) % results.length);
                     }
                   } else if (e.key === 'Enter') {
-                    if (results.length > 0 && searchOpen) {
-                      e.preventDefault();
-                      const target = results[selectedIndex >= 0 && selectedIndex < results.length ? selectedIndex : 0];
-                      if (target) handleSelect(target);
-                    }
+                    e.preventDefault();
+                    void handleEnterKeySearch();
                   } else if (e.key === 'Escape') {
                     setSearchOpen(false);
                     searchInputRef.current?.blur();

@@ -357,6 +357,9 @@ def test_bfsi_turnaround_guardrail_yesbank():
     assert dcf.terminal_roe > dcf.roe_assumed
     assert dcf.terminal_roe <= dcf.cost_of_equity
     assert 10.0 <= dcf.intrinsic_value <= 18.0
+    assert dcf.sensitivity_matrix.col_axis_type == "terminal_roe"
+    mid_row = dcf.sensitivity_matrix.matrix[2]
+    assert len(set(mid_row)) == 5 and all(mid_row[i] < mid_row[i + 1] for i in range(4))
 
 
 def test_non_bfsi_10y_2stage_fade_and_net_debt_bridge():
