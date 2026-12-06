@@ -131,7 +131,7 @@ export function formatAccountingValue(
   value: number | string | null | undefined,
   currency?: string | null,
   isDeduction: boolean = false,
-  options?: { showUnit?: boolean }
+  options?: { showUnit?: boolean; compact?: boolean }
 ): string {
   if (value === null || value === undefined || value === '') return '—';
   const num = typeof value === 'number' ? value : parseFloat(value);

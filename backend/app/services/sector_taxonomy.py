@@ -36,6 +36,8 @@ CANONICAL_COMPANIES: Dict[str, Tuple[str, str, str]] = {
     "AUBANK": ("Financial Services", "Banks - Regional", "AU Small Finance Bank Limited"),
     "BANDHANBNK": ("Financial Services", "Banks - Regional", "Bandhan Bank Limited"),
     "CANBK": ("Financial Services", "Banks - Regional", "Canara Bank"),
+    "YESBANK": ("Financial Services", "Banks - Regional", "Yes Bank Limited"),
+    "RBLBANK": ("Financial Services", "Banks - Regional", "RBL Bank Limited"),
     "UNIONBANK": ("Financial Services", "Banks - Regional", "Union Bank of India"),
     # Wealth & Asset Management
     "360ONE": ("Financial Services", "Asset Management", "360 ONE WAM Limited"),
@@ -141,7 +143,7 @@ PEER_SUB_GROUPS: Dict[str, Dict[str, object]] = {
         "sector": "Financial Services",
         "industry": "Banks - Regional",
         "keywords": ("bank",),
-        "peers": ["HDFCBANK.NS", "ICICIBANK.NS", "SBIN.NS", "KOTAKBANK.NS", "AXISBANK.NS", "INDUSINDBK.NS", "BANKBARODA.NS", "FEDERALBNK.NS"],
+        "peers": ["HDFCBANK.NS", "ICICIBANK.NS", "SBIN.NS", "KOTAKBANK.NS", "AXISBANK.NS", "INDUSINDBK.NS", "FEDERALBNK.NS", "IDFCFIRSTB.NS", "BANKBARODA.NS", "YESBANK.NS"],
     },
     "asset_management": {
         "sector": "Financial Services",

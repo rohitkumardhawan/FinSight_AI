@@ -53,17 +53,18 @@ interface CompanyMetricSummary {
 
 export const CompanyCompareView: React.FC<CompanyCompareViewProps> = ({
   initialA = 'ASIANPAINT.NS',
-  initialB = 'BERGEPAINT.NS',
+  initialB,
   onSelectTicker,
 }) => {
   const router = useRouter();
   const searchParams = useSearchParams();
 
   const paramA = searchParams?.get('a') || initialA;
-  const paramB = searchParams?.get('b') || initialB;
+  const explicitParamB = searchParams?.get('b') || initialB || '';
 
   const [symbolA, setSymbolA] = useState<string>(paramA);
-  const [symbolB, setSymbolB] = useState<string>(paramB);
+  const [symbolB, setSymbolB] = useState<string>(explicitParamB);
+  const [resolvingPeer, setResolvingPeer] = useState<boolean>(!explicitParamB);
 
   const [dataA, setDataA] = useState<CompanyMetricSummary | null>(null);
   const [dataB, setDataB] = useState<CompanyMetricSummary | null>(null);
@@ -200,7 +201,7 @@ export const CompanyCompareView: React.FC<CompanyCompareViewProps> = ({
 
   useEffect(() => {
     const cleanParamA = (paramA || '').trim().toUpperCase();
-    const cleanParamB = (paramB || '').trim().toUpperCase();
+    const cleanParamB = (explicitParamB || '').trim().toUpperCase();
     const userInit = userInitiatedRef.current;
 
     if (userInit) {
@@ -210,13 +211,68 @@ export const CompanyCompareView: React.FC<CompanyCompareViewProps> = ({
       return;
     }
 
-    if (cleanParamA && cleanParamA !== symbolA.toUpperCase()) setSymbolA(cleanParamA);
-    if (cleanParamB && cleanParamB !== symbolB.toUpperCase()) setSymbolB(cleanParamB);
-  }, [paramA, paramB, symbolA, symbolB]);
+    if (cleanParamA && cleanParamA !== symbolA.toUpperCase()) {
+      setSymbolA(cleanParamA);
+      if (!cleanParamB) setSymbolB('');
+    }
+    if (cleanParamB && cleanParamB !== symbolB.toUpperCase()) {
+      setSymbolB(cleanParamB);
+    }
+  }, [paramA, explicitParamB]);
+
+  // Auto-resolve closest same-sector peer whenever Equity B is not explicitly pinned
+  useEffect(() => {
+    if (symbolB && symbolB.trim().toUpperCase() !== symbolA.trim().toUpperCase()) {
+      setResolvingPeer(false);
+      return;
+    }
+    let cancelled = false;
+    const cleanA = (symbolA || 'ASIANPAINT.NS').trim().toUpperCase();
+    const fallbackPeer = (sym: string): string => {
+      if (sym === 'ASIANPAINT.NS') return 'BERGEPAINT.NS';
+      if (sym === 'BERGEPAINT.NS') return 'ASIANPAINT.NS';
+      if (sym === 'TCS.NS') return 'INFY.NS';
+      if (sym === 'INFY.NS') return 'TCS.NS';
+      if (sym === 'HDFCBANK.NS') return 'ICICIBANK.NS';
+      if (/BANK|FIN|SBI|YESBANK|AXIS|KOTAK|INDUSIND/.test(sym)) return 'HDFCBANK.NS';
+      return 'TCS.NS';
+    };
+
+    const resolveClosestPeer = async () => {
+      setResolvingPeer(true);
+      setLoading(true);
+      try {
+        const res = await cachedFetchJson<any>(
+          `${API_BASE}/companies/${encodeURIComponent(cleanA)}/peers`,
+          { timeoutMs: 12000 }
+        );
+        const firstPeer = (res?.peers || []).find(
+          (p: any) => p?.symbol && p.symbol.toUpperCase() !== cleanA
+        );
+        if (!cancelled) {
+          setSymbolB(firstPeer?.symbol ? String(firstPeer.symbol).toUpperCase() : fallbackPeer(cleanA));
+        }
+      } catch {
+        if (!cancelled) {
+          setSymbolB(fallbackPeer(cleanA));
+        }
+      } finally {
+        if (!cancelled) {
+          setResolvingPeer(false);
+        }
+      }
+    };
+
+    resolveClosestPeer();
+    return () => {
+      cancelled = true;
+    };
+  }, [symbolA, symbolB]);
 
   useEffect(() => {
+    if (!symbolA || !symbolB || resolvingPeer) return;
     loadComparison();
-  }, [symbolA, symbolB]);
+  }, [symbolA, symbolB, resolvingPeer]);
 
   const updateUrl = (newA: string, newB: string) => {
     const cleanA = newA.trim().toUpperCase();
@@ -488,7 +544,7 @@ export const CompanyCompareView: React.FC<CompanyCompareViewProps> = ({
 
               // Format text
               const textA = m.isCurrency
-                ? formatFinancialValue(valA, dataA.currency)
+                ? formatFinancialValue(valA, dataA.currency, { compact: true })
                 : m.isPercent
                 ? formatPercent(valA)
                 : m.isMultiple
@@ -498,7 +554,7 @@ export const CompanyCompareView: React.FC<CompanyCompareViewProps> = ({
                 : '—';
 
               const textB = m.isCurrency
-                ? formatFinancialValue(valB, dataB.currency)
+                ? formatFinancialValue(valB, dataB.currency, { compact: true })
                 : m.isPercent
                 ? formatPercent(valB)
                 : m.isMultiple
@@ -519,7 +575,7 @@ export const CompanyCompareView: React.FC<CompanyCompareViewProps> = ({
                   <div className="flex items-center justify-between text-xs mb-2">
                     {/* Val A */}
                     <div className="flex items-center gap-2">
-                      <span className={`font-mono font-bold text-sm ${winner === 1 ? 'text-gold-300' : 'text-slate-300'}`}>
+                      <span className={`font-mono font-bold text-sm whitespace-nowrap tabular-nums ${winner === 1 ? 'text-gold-300' : 'text-slate-300'}`}>
                         {textA}
                       </span>
                       {winner === 1 && (
@@ -541,7 +597,7 @@ export const CompanyCompareView: React.FC<CompanyCompareViewProps> = ({
                           <CheckCircle2 className="h-2.5 w-2.5" /> Leads
                         </span>
                       )}
-                      <span className={`font-mono font-bold text-sm ${winner === -1 ? 'text-cyan-300' : 'text-slate-300'}`}>
+                      <span className={`font-mono font-bold text-sm whitespace-nowrap tabular-nums ${winner === -1 ? 'text-cyan-300' : 'text-slate-300'}`}>
                         {textB}
                       </span>
                     </div>

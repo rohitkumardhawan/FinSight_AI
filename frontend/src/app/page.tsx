@@ -14,6 +14,7 @@ import { ResearchReportsView } from '@/components/ResearchReportsView';
 import { CompanyCompareView } from '@/components/CompanyCompareView';
 import { VerdictOwnershipView } from '@/components/VerdictOwnershipView';
 import { CsvImportModal } from '@/components/CsvImportModal';
+import { ComplianceFooter } from '@/components/ComplianceFooter';
 import { API_BASE, BACKEND_URL } from '@/lib/api';
 
 function MainDashboardContent() {
@@ -24,7 +25,8 @@ function MainDashboardContent() {
   const symbolParam = searchParams?.get('symbol') || searchParams?.get('ticker');
 
   const [activeSection, setActiveSection] = useState<string>(tabParam);
-  const [currentTicker, setCurrentTicker] = useState<string>('ASIANPAINT.NS');
+  const [currentTicker, setCurrentTicker] = useState<string>(symbolParam || 'ASIANPAINT.NS');
+  const [tickerReady, setTickerReady] = useState<boolean>(Boolean(symbolParam));
   const [backendConnected, setBackendConnected] = useState<boolean>(true);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState<boolean>(false);
   const [isCsvModalOpen, setIsCsvModalOpen] = useState<boolean>(false);
@@ -34,10 +36,11 @@ function MainDashboardContent() {
     text: 'Connecting to Neon...',
   });
 
-  // 1. Initial Company Discovery & Persistence
+  // 1. Initial Company Discovery & Persistence (single-pass to avoid ticker flash on mount)
   useEffect(() => {
     if (symbolParam) {
       setCurrentTicker(symbolParam);
+      setTickerReady(true);
       try {
         localStorage.setItem('finsight_last_company', symbolParam);
       } catch {}
@@ -53,6 +56,8 @@ function MainDashboardContent() {
       }
     } catch {
       setCurrentTicker('ASIANPAINT.NS');
+    } finally {
+      setTickerReady(true);
     }
   }, [symbolParam]);
 
@@ -82,9 +87,10 @@ function MainDashboardContent() {
     router.push(`/company/${encodeURIComponent(currentTicker)}?tab=${sectionId}`);
   };
 
-  // 2. Fetch Neon Lakebase Postgres Health Live
+  // 2. Fetch Neon Lakebase Postgres Health + Live Backend Health
   useEffect(() => {
     let isMounted = true;
+    let neonOk = false;
 
     async function checkNeon() {
       try {
@@ -93,24 +99,22 @@ function MainDashboardContent() {
 
         if (res.ok) {
           const data = await res.json();
+          neonOk = true;
           setNeonStatus({
             connected: true,
-            text: `Neon Postgres: Connected (${data.branch || 'production'} • ${data.latency_ms || 12}ms)`,
+            text: `Neon Live • Online${data.latency_ms ? ` (${data.latency_ms}ms)` : ''}`,
           });
           setBackendConnected(true);
-        } else {
-          setNeonStatus({
-            connected: false,
-            text: 'Neon Postgres: Standalone Cache',
-          });
+        } else if (!neonOk) {
+          // Defer to backend /health before marking offline if Vercel lacks direct DATABASE_URL
+          setNeonStatus((prev) =>
+            prev.connected
+              ? prev
+              : { connected: false, text: 'Connecting to Neon...' }
+          );
         }
       } catch {
-        if (isMounted) {
-          setNeonStatus({
-            connected: false,
-            text: 'Neon Postgres: Unreachable',
-          });
-        }
+        // Defer to backend /health check below
       }
     }
 
@@ -124,14 +128,33 @@ function MainDashboardContent() {
         if (res.ok) {
           setBackendConnected(true);
           setConnectionNotice('Live API · Online');
+          if (!neonOk) {
+            neonOk = true;
+            setNeonStatus({
+              connected: true,
+              text: 'Neon Live • Online',
+            });
+          }
         } else {
           setBackendConnected(false);
           setConnectionNotice('Live API · Standby');
+          if (!neonOk) {
+            setNeonStatus({
+              connected: false,
+              text: 'Neon Postgres: Standalone Cache',
+            });
+          }
         }
       } catch {
         if (isMounted) {
           setBackendConnected(false);
           setConnectionNotice('Live API · Standby');
+          if (!neonOk) {
+            setNeonStatus({
+              connected: false,
+              text: 'Neon Postgres: Standalone Cache',
+            });
+          }
         }
       }
     }
@@ -207,7 +230,12 @@ function MainDashboardContent() {
 
         {/* Dynamic Workspace Container */}
         <main className="p-4 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto space-y-6">
-          {activeSection === 'overview' || activeSection === 'company-analysis' || activeSection === 'ai-research' ? (
+          {!tickerReady ? (
+            <div className="space-y-4">
+              <div className="h-28 bg-navy-900 border border-navy-800 rounded-xl animate-pulse" />
+              <div className="h-64 bg-navy-900 border border-navy-800 rounded-xl animate-pulse" />
+            </div>
+          ) : activeSection === 'overview' || activeSection === 'company-analysis' || activeSection === 'ai-research' ? (
             <CompanyDashboardView
               symbolOrId={currentTicker}
               currentTab={activeSection}
@@ -266,6 +294,7 @@ function MainDashboardContent() {
             />
           )}
         </main>
+        <ComplianceFooter compact />
       </div>
 
       {/* CSV Import Modal */}

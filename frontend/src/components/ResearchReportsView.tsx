@@ -22,6 +22,7 @@ import {
 import { API_BASE } from '@/lib/api';
 import { cachedFetchJson, peekCachedJson } from '@/lib/dataCache';
 import { exportCompanyExcelModel, exportCompanyDatasetCsv } from '@/lib/exportExcel';
+import { ComplianceFooter, SEBI_COMPLIANCE_TEXT } from '@/components/ComplianceFooter';
 import { 
   formatFinancialValue, 
   formatPerShare, 
@@ -51,12 +52,30 @@ interface ReportPreviewData {
   upside_downside_pct: number;
   rating_stance: string;
   rating_color: string;
+  quantitative_signal?: string;
+  signal_color?: string;
+  recommendation_score?: number | null;
+  price_as_of?: string;
+  fundamentals_through?: string;
+  disclaimer?: string;
   thesis: string;
   dcf_summary: {
+    valuation_model?: string;
+    is_bfsi?: boolean;
     wacc: number;
+    cost_of_equity?: number;
     terminal_growth_rate: number;
     growth_rate: number;
     enterprise_value: string;
+    equity_value?: string;
+    book_equity_base?: string | null;
+    pv_cash_flows?: string | null;
+    pv_terminal_value?: string | null;
+    terminal_value_raw?: number | null;
+    roe_assumed?: number | null;
+    terminal_roe?: number | null;
+    turnaround_mode?: boolean;
+    turnaround_note?: string | null;
     net_debt: string;
     intrinsic_value: string;
   };
@@ -102,6 +121,7 @@ export const ResearchReportsView: React.FC<ResearchReportsViewProps> = ({
   const [downloadingExcel, setDownloadingExcel] = useState<boolean>(false);
   const [downloadingCsv, setDownloadingCsv] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
 
   const sym = ticker || 'ASIANPAINT.NS';
 
@@ -138,6 +158,7 @@ export const ResearchReportsView: React.FC<ResearchReportsViewProps> = ({
   // 2. Download Institutional PDF Report
   const handleDownloadPdf = async () => {
     setDownloading(true);
+    setExportError(null);
     try {
       const res = await fetch(`${API_BASE}/companies/${encodeURIComponent(sym)}/report/pdf`);
       if (!res.ok) {
@@ -155,7 +176,7 @@ export const ResearchReportsView: React.FC<ResearchReportsViewProps> = ({
       document.body.removeChild(a);
     } catch (err: any) {
       console.error('Error downloading PDF report:', err);
-      alert(`Could not download PDF report: ${err.message}`);
+      setExportError(`Could not export PDF memo: ${err.message || 'Unknown error'}`);
     } finally {
       setDownloading(false);
     }
@@ -190,13 +211,26 @@ export const ResearchReportsView: React.FC<ResearchReportsViewProps> = ({
   };
 
   const isUpside = (report?.upside_downside_pct ?? 0) >= 0;
-  const ratingBadgeClass = 
-    report?.rating_stance?.includes('BUY') || report?.rating_stance?.includes('OVERWEIGHT')
-      ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
+  const quantSignal =
+    report?.quantitative_signal ||
+    (report?.rating_stance?.includes('BUY') || report?.rating_stance?.includes('OVERWEIGHT')
+      ? 'Constructive'
       : report?.rating_stance?.includes('SELL') || report?.rating_stance?.includes('UNDERWEIGHT')
+      ? 'Cautious'
+      : report?.rating_stance
+      ? 'Neutral'
+      : '');
+  const ratingBadgeClass =
+    quantSignal === 'Constructive'
+      ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
+      : quantSignal === 'Cautious'
       ? 'bg-rose-500/10 text-rose-400 border-rose-500/30'
       : 'bg-amber-500/10 text-amber-400 border-amber-500/30';
 
+  const isBfsiModel = Boolean(
+    report?.dcf_summary?.is_bfsi || report?.dcf_summary?.valuation_model === 'BANK_EXCESS_RETURN'
+  );
+  const keRate = report?.dcf_summary?.cost_of_equity ?? report?.dcf_summary?.wacc ?? 0;
   const exchangeLabel = normalizeExchange(report?.exchange, report?.symbol || sym);
 
   return (
@@ -209,18 +243,28 @@ export const ResearchReportsView: React.FC<ResearchReportsViewProps> = ({
               <FileText className="h-6 w-6 text-gold-accent" />
               Institutional Research Memo
             </h1>
-            {report?.rating_stance ? (
+            {quantSignal ? (
               <span className={`px-2.5 py-1 rounded-full text-xs font-semibold border ${ratingBadgeClass}`}>
-                {report.rating_stance}
+                Signal: {quantSignal}
               </span>
             ) : (
               <span className="px-2.5 py-1 rounded-full text-xs font-semibold border bg-navy-800 text-slate-300 border-navy-700">
                 ANALYST MEMO
               </span>
             )}
-            <span className="px-2 py-0.5 rounded text-[11px] font-medium bg-navy-800 text-slate-300 border border-navy-700">
+            <span className="px-2 py-0.5 rounded text-[11px] font-medium bg-navy-800 text-slate-300 border border-navy-700 whitespace-nowrap">
               {exchangeLabel}: {report?.symbol || sym}
             </span>
+            {report?.price_as_of && (
+              <span className="px-2 py-0.5 rounded text-[11px] font-mono bg-navy-900 text-slate-300 border border-navy-700/80 whitespace-nowrap">
+                Price as of {report.price_as_of}
+              </span>
+            )}
+            {report?.fundamentals_through && (
+              <span className="px-2 py-0.5 rounded text-[11px] font-mono bg-navy-900 text-cyan-300 border border-cyan-500/20 whitespace-nowrap">
+                Fundamentals through {report.fundamentals_through}
+              </span>
+            )}
           </div>
           <p className="text-xs text-slate-400 mt-1">
             Publication-grade institutional equity memo compiled from canonical Neon PostgreSQL financials, DCF models, and risk scorecard.
@@ -285,12 +329,27 @@ export const ResearchReportsView: React.FC<ResearchReportsViewProps> = ({
             ) : (
               <>
                 <Download className="h-4 w-4 text-navy-950" />
-                Download PDF Report
+                Export PDF Memo
               </>
             )}
           </button>
         </div>
       </div>
+
+      {exportError && (
+        <div className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-lg bg-rose-500/10 border border-rose-500/30 text-xs text-rose-300">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 text-rose-400 shrink-0" />
+            <span>{exportError}</span>
+          </div>
+          <button
+            onClick={() => setExportError(null)}
+            className="text-rose-300 hover:text-white font-semibold"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* 2. Body State: Skeleton Loader (when loading and no report yet), Explicit Error Card (with Retry), or Full Preview */}
       {loading && !report ? (
@@ -344,16 +403,20 @@ export const ResearchReportsView: React.FC<ResearchReportsViewProps> = ({
             </div>
 
             <div className="bg-navy-900 border border-navy-800 rounded-xl p-3.5">
-              <span className="text-[11px] font-medium text-slate-400 uppercase tracking-wider block">DCF Intrinsic Value</span>
-              <p className="text-lg font-bold text-gold-400 mt-1">
+              <span className="text-[11px] font-medium text-slate-400 uppercase tracking-wider block">
+                {isBfsiModel ? 'Excess Return Fair Value' : 'DCF Intrinsic Value'}
+              </span>
+              <p className="text-lg font-bold text-gold-400 mt-1 tabular-nums">
                 {formatPerShare(report.dcf_intrinsic_value, report.currency)}
               </p>
-              <span className="text-[10px] text-slate-400">Fair Value Target</span>
+              <span className="text-[10px] text-slate-400">
+                {isBfsiModel ? 'BFSI Excess Return Model' : 'Fair Value Target'}
+              </span>
             </div>
 
             <div className="bg-navy-900 border border-navy-800 rounded-xl p-3.5">
               <span className="text-[11px] font-medium text-slate-400 uppercase tracking-wider block">Implied Upside</span>
-              <p className={`text-lg font-bold mt-1 flex items-center gap-1 ${isUpside ? 'text-emerald-400' : 'text-rose-400'}`}>
+              <p className={`text-lg font-bold mt-1 flex items-center gap-1 tabular-nums ${isUpside ? 'text-emerald-400' : 'text-rose-400'}`}>
                 {isUpside ? <TrendingUp className="h-4 w-4" /> : <TrendingDown className="h-4 w-4" />}
                 {report.upside_downside_pct > 0 ? '+' : ''}{report.upside_downside_pct.toFixed(2)}%
               </p>
@@ -361,11 +424,23 @@ export const ResearchReportsView: React.FC<ResearchReportsViewProps> = ({
             </div>
 
             <div className="bg-navy-900 border border-navy-800 rounded-xl p-3.5">
-              <span className="text-[11px] font-medium text-slate-400 uppercase tracking-wider block">WACC / TG</span>
-              <p className="text-lg font-bold text-slate-200 mt-1">
-                {(report.dcf_summary.wacc * 100).toFixed(1)}% / {(report.dcf_summary.terminal_growth_rate * 100).toFixed(1)}%
+              <span className="text-[11px] font-medium text-slate-400 uppercase tracking-wider block">
+                {isBfsiModel ? 'Ke / Term. ROE' : 'WACC / TG'}
+              </span>
+              <p className="text-lg font-bold text-slate-200 mt-1 tabular-nums">
+                {isBfsiModel
+                  ? `${(keRate * 100).toFixed(1)}% / ${
+                      report.dcf_summary.turnaround_mode
+                        ? 'TV=0'
+                        : report.dcf_summary.terminal_roe != null
+                        ? `${(report.dcf_summary.terminal_roe * 100).toFixed(1)}%`
+                        : `${(report.dcf_summary.terminal_growth_rate * 100).toFixed(1)}%`
+                    }`
+                  : `${(report.dcf_summary.wacc * 100).toFixed(1)}% / ${(report.dcf_summary.terminal_growth_rate * 100).toFixed(1)}%`}
               </p>
-              <span className="text-[10px] text-slate-400">Discount & Terminal Rates</span>
+              <span className="text-[10px] text-slate-400">
+                {isBfsiModel ? 'Cost of Equity & Terminal' : 'Discount & Terminal Rates'}
+              </span>
             </div>
 
             <div className="bg-navy-900 border border-navy-800 rounded-xl p-3.5 col-span-2 md:col-span-1">
@@ -482,32 +557,74 @@ export const ResearchReportsView: React.FC<ResearchReportsViewProps> = ({
           {/* DCF Valuation & Scenarios Summary */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <div className="bg-navy-900 border border-navy-800 rounded-xl p-5 space-y-4">
-              <div className="flex items-center gap-2 border-b border-navy-800 pb-3">
-                <Scale className="h-5 w-5 text-gold-accent" />
-                <h2 className="text-base font-bold text-white">DCF Model Architecture</h2>
+              <div className="flex items-center justify-between gap-2 border-b border-navy-800 pb-3">
+                <div className="flex items-center gap-2">
+                  <Scale className="h-5 w-5 text-gold-accent" />
+                  <h2 className="text-base font-bold text-white">
+                    {isBfsiModel ? 'BFSI Excess Return Model' : 'DCF Model Architecture'}
+                  </h2>
+                </div>
+                {isBfsiModel && (
+                  <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-sky-500/10 text-sky-300 border border-sky-500/20">
+                    2-Stage Equity Residual Income
+                  </span>
+                )}
               </div>
-              <div className="space-y-2.5 text-xs">
-                <div className="flex items-center justify-between p-2.5 rounded bg-navy-950/60 border border-navy-800/80">
-                  <span className="text-slate-400">Projected Enterprise Value</span>
-                  <span className="font-mono font-semibold text-white">{report.dcf_summary.enterprise_value}</span>
+              {isBfsiModel ? (
+                <div className="space-y-2.5 text-xs">
+                  {report.dcf_summary.book_equity_base && (
+                    <div className="flex items-center justify-between p-2.5 rounded bg-navy-950/60 border border-navy-800/80">
+                      <span className="text-slate-400">Common Book Equity (BV₀)</span>
+                      <span className="font-mono font-semibold text-white whitespace-nowrap">{report.dcf_summary.book_equity_base}</span>
+                    </div>
+                  )}
+                  <div className="flex items-center justify-between p-2.5 rounded bg-navy-950/60 border border-navy-800/80">
+                    <span className="text-slate-400">Cost of Equity (Ke)</span>
+                    <span className="font-mono font-semibold text-cyan-400">{(keRate * 100).toFixed(1)}%</span>
+                  </div>
+                  <div className="flex items-center justify-between p-2.5 rounded bg-navy-950/60 border border-navy-800/80">
+                    <span className="text-slate-400">Terminal Excess Value</span>
+                    <span className="font-mono font-semibold text-slate-200 whitespace-nowrap">
+                      {report.dcf_summary.turnaround_mode
+                        ? 'TV = ₹0 (Turnaround Guardrail)'
+                        : (report.dcf_summary.pv_terminal_value || '—')}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between p-2.5 rounded bg-navy-950/60 border border-navy-800/80">
+                    <span className="text-slate-400">Equity Value</span>
+                    <span className="font-mono font-semibold text-white whitespace-nowrap">
+                      {report.dcf_summary.equity_value || report.dcf_summary.enterprise_value}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between p-2.5 rounded bg-navy-950/60 border border-navy-800/80">
+                    <span className="text-slate-400">Intrinsic Fair Value Per Share</span>
+                    <span className="font-mono font-bold text-gold-400 whitespace-nowrap">{report.dcf_summary.intrinsic_value}</span>
+                  </div>
                 </div>
-                <div className="flex items-center justify-between p-2.5 rounded bg-navy-950/60 border border-navy-800/80">
-                  <span className="text-slate-400">Net Debt Position</span>
-                  <span className="font-mono font-semibold text-slate-200">{report.dcf_summary.net_debt}</span>
+              ) : (
+                <div className="space-y-2.5 text-xs">
+                  <div className="flex items-center justify-between p-2.5 rounded bg-navy-950/60 border border-navy-800/80">
+                    <span className="text-slate-400">Projected Enterprise Value</span>
+                    <span className="font-mono font-semibold text-white whitespace-nowrap">{report.dcf_summary.enterprise_value}</span>
+                  </div>
+                  <div className="flex items-center justify-between p-2.5 rounded bg-navy-950/60 border border-navy-800/80">
+                    <span className="text-slate-400">Net Debt Position</span>
+                    <span className="font-mono font-semibold text-slate-200 whitespace-nowrap">{report.dcf_summary.net_debt}</span>
+                  </div>
+                  <div className="flex items-center justify-between p-2.5 rounded bg-navy-950/60 border border-navy-800/80">
+                    <span className="text-slate-400">Weighted Average Cost of Capital (WACC)</span>
+                    <span className="font-mono font-semibold text-cyan-400">{(report.dcf_summary.wacc * 100).toFixed(2)}%</span>
+                  </div>
+                  <div className="flex items-center justify-between p-2.5 rounded bg-navy-950/60 border border-navy-800/80">
+                    <span className="text-slate-400">Terminal Growth Rate (g)</span>
+                    <span className="font-mono font-semibold text-slate-200">{(report.dcf_summary.terminal_growth_rate * 100).toFixed(2)}%</span>
+                  </div>
+                  <div className="flex items-center justify-between p-2.5 rounded bg-navy-950/60 border border-navy-800/80">
+                    <span className="text-slate-400">Intrinsic Fair Value Per Share</span>
+                    <span className="font-mono font-bold text-gold-400 whitespace-nowrap">{report.dcf_summary.intrinsic_value}</span>
+                  </div>
                 </div>
-                <div className="flex items-center justify-between p-2.5 rounded bg-navy-950/60 border border-navy-800/80">
-                  <span className="text-slate-400">Weighted Average Cost of Capital (WACC)</span>
-                  <span className="font-mono font-semibold text-cyan-400">{(report.dcf_summary.wacc * 100).toFixed(2)}%</span>
-                </div>
-                <div className="flex items-center justify-between p-2.5 rounded bg-navy-950/60 border border-navy-800/80">
-                  <span className="text-slate-400">Terminal Growth Rate (g)</span>
-                  <span className="font-mono font-semibold text-slate-200">{(report.dcf_summary.terminal_growth_rate * 100).toFixed(2)}%</span>
-                </div>
-                <div className="flex items-center justify-between p-2.5 rounded bg-navy-950/60 border border-navy-800/80">
-                  <span className="text-slate-400">Intrinsic Fair Value Per Share</span>
-                  <span className="font-mono font-bold text-gold-400">{report.dcf_summary.intrinsic_value}</span>
-                </div>
-              </div>
+              )}
             </div>
 
             {/* Valuation Scenarios */}
@@ -649,15 +766,14 @@ export const ResearchReportsView: React.FC<ResearchReportsViewProps> = ({
           {/* Institutional Disclaimers & Regulatory Notice */}
           <div className="p-4 bg-navy-900/60 border border-navy-800 rounded-xl text-[11px] text-slate-400 space-y-1.5 leading-relaxed">
             <span className="font-semibold text-slate-300 uppercase tracking-wider block text-[10px]">
-              Institutional Compliance & Research Notice
+              Institutional Compliance &amp; SEBI Notice
             </span>
-            <p>
-              This research report is automatically compiled by FinSight AI&apos;s institutional valuation engine. All historical financials, statement restatements, and valuation scenarios are grounded in Neon PostgreSQL canonical stores and exchange disclosures. DCF intrinsic values reflect mathematical discounted cash flow models under specified cost of capital and terminal growth parameters.
-            </p>
+            <p>{report.disclaimer || SEBI_COMPLIANCE_TEXT}</p>
             <p className="text-slate-400 text-[10px]">
-              Generated on {new Date(report.generated_at).toLocaleString()} • FinSight AI Architecture v4.0.0 • Confidential
+              Generated on {new Date(report.generated_at).toLocaleString()} • FinSight AI Architecture v4.0.0
             </p>
           </div>
+          <ComplianceFooter compact className="rounded-xl border border-navy-800" />
         </>
       ) : null}
     </div>

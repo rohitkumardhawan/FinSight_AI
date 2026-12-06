@@ -187,7 +187,7 @@ export const FinancialRatiosView: React.FC<FinancialRatiosViewProps> = ({
     if (/financial|bank|insurance|nbfc|credit|capital markets/.test(sec) || /financial|bank|insurance|nbfc|credit|capital markets/.test(ind)) {
       return true;
     }
-    return ['HDFCBANK', 'ICICIBANK', 'SBIN', 'AXISBANK', 'KOTAKBANK', 'INDUSINDBK', 'BANKBARODA', 'PNB', 'IDFCFIRSTB', 'FEDERALBNK', 'AUBANK', 'BANDHANBNK', 'BAJFINANCE', 'BAJAJFINSV', 'CHOLAFIN', 'SHRIRAMFIN', 'MUTHOOTFIN'].some((p) => sym.startsWith(p));
+    return ['HDFCBANK', 'ICICIBANK', 'SBIN', 'AXISBANK', 'KOTAKBANK', 'INDUSINDBK', 'BANKBARODA', 'PNB', 'IDFCFIRSTB', 'FEDERALBNK', 'AUBANK', 'BANDHANBNK', 'YESBANK', 'RBLBANK', 'CANBK', 'UNIONBANK', 'BAJFINANCE', 'BAJAJFINSV', 'CHOLAFIN', 'SHRIRAMFIN', 'MUTHOOTFIN', 'JIOFIN', 'PFC', 'RECLTD', 'SBILIFE', 'HDFCLIFE', 'ICICIPRULI', 'ICICIGI'].some((p) => sym.startsWith(p));
   }, [companyInfo]);
 
   const finiteOrNull = (val: number | null | undefined): number | null =>
@@ -651,6 +651,10 @@ export const FinancialRatiosView: React.FC<FinancialRatiosViewProps> = ({
       ) : (
         /* Historical Ratios Multi-Year Comparison Table */
         <div className="bg-navy-900 border border-navy-800 rounded-2xl overflow-hidden shadow-xl">
+        <div className="px-4 py-1.5 bg-navy-950/90 border-b border-navy-800 flex items-center justify-between text-[10px] font-mono text-slate-400">
+          <span>{isBank ? 'BFSI Normalized Ratios • Non-applicable industrial metrics excluded' : 'Multi-Year Standardized Financial Ratios'}</span>
+          <span className="text-slate-500">Scroll horizontally to view all periods →</span>
+        </div>
         <div className="overflow-x-auto">
           <table className="w-full text-left">
             <thead className="bg-navy-950 text-slate-400 text-[11px] uppercase tracking-wider border-b border-navy-800">
@@ -678,28 +682,32 @@ export const FinancialRatiosView: React.FC<FinancialRatiosViewProps> = ({
                   1. Profitability & Returns Ratios
                 </td>
               </tr>
-              <tr className="hover:bg-navy-800/30">
-                <td className="py-3 px-4 font-medium text-slate-300 sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06]">
-                  Gross Profit Margin
-                  <div className="text-[10px] text-slate-500 font-mono">(Revenue - COGS) / Revenue</div>
-                </td>
-                {activePeriods.map((p, idx) => (
-                  <td key={idx} className="py-3 px-4 text-right font-mono text-slate-200">
-                    {formatPercent(getGrossMargin(p))}
-                  </td>
-                ))}
-              </tr>
-              <tr className="hover:bg-navy-800/30">
-                <td className="py-3 px-4 font-medium text-slate-300 sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06]">
-                  Operating Margin (EBIT Margin / OPM)
-                  <div className="text-[10px] text-slate-500 font-mono">Operating Income / Revenue</div>
-                </td>
-                {activePeriods.map((p, idx) => (
-                  <td key={idx} className="py-3 px-4 text-right font-mono text-slate-200">
-                    {formatPercent(getOperatingMargin(p))}
-                  </td>
-                ))}
-              </tr>
+              {!isBank && (
+                <>
+                  <tr className="hover:bg-navy-800/30">
+                    <td className="py-3 px-4 font-medium text-slate-300 sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06]">
+                      Gross Profit Margin
+                      <div className="text-[10px] text-slate-500 font-mono">(Revenue - COGS) / Revenue</div>
+                    </td>
+                    {activePeriods.map((p, idx) => (
+                      <td key={idx} className="py-3 px-4 text-right font-mono text-slate-200 whitespace-nowrap">
+                        {formatPercent(getGrossMargin(p))}
+                      </td>
+                    ))}
+                  </tr>
+                  <tr className="hover:bg-navy-800/30">
+                    <td className="py-3 px-4 font-medium text-slate-300 sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06]">
+                      Operating Margin (EBIT Margin / OPM)
+                      <div className="text-[10px] text-slate-500 font-mono">Operating Income / Revenue</div>
+                    </td>
+                    {activePeriods.map((p, idx) => (
+                      <td key={idx} className="py-3 px-4 text-right font-mono text-slate-200 whitespace-nowrap">
+                        {formatPercent(getOperatingMargin(p))}
+                      </td>
+                    ))}
+                  </tr>
+                </>
+              )}
               <tr className="hover:bg-navy-800/30">
                 <td className="py-3 px-4 font-medium text-slate-300 sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06]">
                   Net Profit Margin
@@ -733,60 +741,68 @@ export const FinancialRatiosView: React.FC<FinancialRatiosViewProps> = ({
                   </td>
                 ))}
               </tr>
-              <tr className="hover:bg-navy-800/30">
-                <td className="py-3 px-4 font-medium text-slate-300 sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06]">
-                  Return on Capital Employed (ROCE)
-                  <div className="text-[10px] text-slate-500 font-mono">{isBank ? 'N/A (Bank / Financial Sector)' : 'Pre-tax EBIT / (Total Assets - Current Liabilities)'}</div>
-                </td>
-                {activePeriods.map((p, idx) => (
-                  <td key={idx} className="py-3 px-4 text-right font-mono text-gold-300 font-semibold">
-                    {formatPercent(getROCE(p))}
-                  </td>
-                ))}
-              </tr>
-              <tr className="hover:bg-navy-800/30">
-                <td className="py-3 px-4 font-medium text-slate-300 sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06]">
-                  Return on Invested Capital (ROIC)
-                  <div className="text-[10px] text-slate-500 font-mono">{isBank ? 'N/A (Bank / Financial Sector)' : 'Post-tax NOPAT / Invested Capital'}</div>
-                </td>
-                {activePeriods.map((p, idx) => (
-                  <td key={idx} className="py-3 px-4 text-right font-mono text-gold-300 font-semibold">
-                    {formatPercent(getROIC(p))}
-                  </td>
-                ))}
-              </tr>
+              {!isBank && (
+                <>
+                  <tr className="hover:bg-navy-800/30">
+                    <td className="py-3 px-4 font-medium text-slate-300 sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06]">
+                      Return on Capital Employed (ROCE)
+                      <div className="text-[10px] text-slate-500 font-mono">Pre-tax EBIT / (Total Assets - Current Liabilities)</div>
+                    </td>
+                    {activePeriods.map((p, idx) => (
+                      <td key={idx} className="py-3 px-4 text-right font-mono text-gold-300 font-semibold whitespace-nowrap">
+                        {formatPercent(getROCE(p))}
+                      </td>
+                    ))}
+                  </tr>
+                  <tr className="hover:bg-navy-800/30">
+                    <td className="py-3 px-4 font-medium text-slate-300 sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06]">
+                      Return on Invested Capital (ROIC)
+                      <div className="text-[10px] text-slate-500 font-mono">Post-tax NOPAT / Invested Capital</div>
+                    </td>
+                    {activePeriods.map((p, idx) => (
+                      <td key={idx} className="py-3 px-4 text-right font-mono text-gold-300 font-semibold whitespace-nowrap">
+                        {formatPercent(getROIC(p))}
+                      </td>
+                    ))}
+                  </tr>
+                </>
+              )}
 
-              {/* LIQUIDITY RATIOS */}
-              <tr className="bg-navy-950/80">
-                <td
-                  colSpan={activePeriods.length + 1}
-                  className="py-2 px-4 text-[11px] font-bold tracking-wider uppercase text-cyan-400 border-t border-b border-cyan-500/20"
-                >
-                  2. Liquidity & Short-Term Solvency
-                </td>
-              </tr>
-              <tr className="hover:bg-navy-800/30">
-                <td className="py-3 px-4 font-medium text-slate-300 sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06]">
-                  Current Ratio
-                  <div className="text-[10px] text-slate-500 font-mono">Current Assets / Current Liabilities</div>
-                </td>
-                {activePeriods.map((p, idx) => (
-                  <td key={idx} className="py-3 px-4 text-right font-mono text-slate-200">
-                    {formatMultiple(getCurrentRatio(p))}
-                  </td>
-                ))}
-              </tr>
-              <tr className="hover:bg-navy-800/30">
-                <td className="py-3 px-4 font-medium text-slate-300 sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06]">
-                  Quick Ratio (Acid-Test)
-                  <div className="text-[10px] text-slate-500 font-mono">(Current Assets - Inventory) / Current Liabilities</div>
-                </td>
-                {activePeriods.map((p, idx) => (
-                  <td key={idx} className="py-3 px-4 text-right font-mono text-slate-200">
-                    {formatMultiple(getQuickRatio(p))}
-                  </td>
-                ))}
-              </tr>
+              {/* LIQUIDITY RATIOS (Non-BFSI) */}
+              {!isBank && (
+                <>
+                  <tr className="bg-navy-950/80">
+                    <td
+                      colSpan={activePeriods.length + 1}
+                      className="py-2 px-4 text-[11px] font-bold tracking-wider uppercase text-cyan-400 border-t border-b border-cyan-500/20"
+                    >
+                      2. Liquidity & Short-Term Solvency
+                    </td>
+                  </tr>
+                  <tr className="hover:bg-navy-800/30">
+                    <td className="py-3 px-4 font-medium text-slate-300 sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06]">
+                      Current Ratio
+                      <div className="text-[10px] text-slate-500 font-mono">Current Assets / Current Liabilities</div>
+                    </td>
+                    {activePeriods.map((p, idx) => (
+                      <td key={idx} className="py-3 px-4 text-right font-mono text-slate-200 whitespace-nowrap">
+                        {formatMultiple(getCurrentRatio(p))}
+                      </td>
+                    ))}
+                  </tr>
+                  <tr className="hover:bg-navy-800/30">
+                    <td className="py-3 px-4 font-medium text-slate-300 sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06]">
+                      Quick Ratio (Acid-Test)
+                      <div className="text-[10px] text-slate-500 font-mono">(Current Assets - Inventory) / Current Liabilities</div>
+                    </td>
+                    {activePeriods.map((p, idx) => (
+                      <td key={idx} className="py-3 px-4 text-right font-mono text-slate-200 whitespace-nowrap">
+                        {formatMultiple(getQuickRatio(p))}
+                      </td>
+                    ))}
+                  </tr>
+                </>
+              )}
 
               {/* LEVERAGE & SOLVENCY RATIOS */}
               <tr className="bg-navy-950/80">
@@ -808,28 +824,32 @@ export const FinancialRatiosView: React.FC<FinancialRatiosViewProps> = ({
                   </td>
                 ))}
               </tr>
-              <tr className="hover:bg-navy-800/30">
-                <td className="py-3 px-4 font-medium text-slate-300 sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06]">
-                  Debt / EBITDA
-                  <div className="text-[10px] text-slate-500 font-mono">{isBank ? 'N/A (Bank / Financial Sector)' : 'Total Debt / EBITDA'}</div>
-                </td>
-                {activePeriods.map((p, idx) => (
-                  <td key={idx} className="py-3 px-4 text-right font-mono text-slate-200">
-                    {formatMultiple(getDebtToEbitda(p))}
-                  </td>
-                ))}
-              </tr>
-              <tr className="hover:bg-navy-800/30">
-                <td className="py-3 px-4 font-medium text-slate-300 sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06]">
-                  Interest Coverage Ratio
-                  <div className="text-[10px] text-slate-500 font-mono">{isBank ? 'N/A (Deposits are Banking Cost of Funds)' : 'Operating Profit (EBIT) / Interest Expense'}</div>
-                </td>
-                {activePeriods.map((p, idx) => (
-                  <td key={idx} className="py-3 px-4 text-right font-mono text-slate-200">
-                    {formatMultiple(getInterestCoverage(p))}
-                  </td>
-                ))}
-              </tr>
+              {!isBank && (
+                <>
+                  <tr className="hover:bg-navy-800/30">
+                    <td className="py-3 px-4 font-medium text-slate-300 sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06]">
+                      Debt / EBITDA
+                      <div className="text-[10px] text-slate-500 font-mono">Total Debt / EBITDA</div>
+                    </td>
+                    {activePeriods.map((p, idx) => (
+                      <td key={idx} className="py-3 px-4 text-right font-mono text-slate-200 whitespace-nowrap">
+                        {formatMultiple(getDebtToEbitda(p))}
+                      </td>
+                    ))}
+                  </tr>
+                  <tr className="hover:bg-navy-800/30">
+                    <td className="py-3 px-4 font-medium text-slate-300 sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06]">
+                      Interest Coverage Ratio
+                      <div className="text-[10px] text-slate-500 font-mono">Operating Profit (EBIT) / Interest Expense</div>
+                    </td>
+                    {activePeriods.map((p, idx) => (
+                      <td key={idx} className="py-3 px-4 text-right font-mono text-slate-200 whitespace-nowrap">
+                        {formatMultiple(getInterestCoverage(p))}
+                      </td>
+                    ))}
+                  </tr>
+                </>
+              )}
 
               {/* EFFICIENCY RATIOS */}
               <tr className="bg-navy-950/80">
@@ -851,28 +871,32 @@ export const FinancialRatiosView: React.FC<FinancialRatiosViewProps> = ({
                   </td>
                 ))}
               </tr>
-              <tr className="hover:bg-navy-800/30">
-                <td className="py-3 px-4 font-medium text-slate-300 sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06]">
-                  Inventory Turnover
-                  <div className="text-[10px] text-slate-500 font-mono">{isBank ? 'N/A (Non-Inventory Financial)' : 'Cost of Goods Sold / Inventory'}</div>
-                </td>
-                {activePeriods.map((p, idx) => (
-                  <td key={idx} className="py-3 px-4 text-right font-mono text-slate-200">
-                    {formatMultiple(getInventoryTurnover(p))}
-                  </td>
-                ))}
-              </tr>
-              <tr className="hover:bg-navy-800/30">
-                <td className="py-3 px-4 font-medium text-slate-300 sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06]">
-                  Receivables Turnover
-                  <div className="text-[10px] text-slate-500 font-mono">{isBank ? 'N/A (Banking Loan Book)' : 'Revenue / Trade Receivables'}</div>
-                </td>
-                {activePeriods.map((p, idx) => (
-                  <td key={idx} className="py-3 px-4 text-right font-mono text-slate-200">
-                    {formatMultiple(getReceivablesTurnover(p))}
-                  </td>
-                ))}
-              </tr>
+              {!isBank && (
+                <>
+                  <tr className="hover:bg-navy-800/30">
+                    <td className="py-3 px-4 font-medium text-slate-300 sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06]">
+                      Inventory Turnover
+                      <div className="text-[10px] text-slate-500 font-mono">Cost of Goods Sold / Inventory</div>
+                    </td>
+                    {activePeriods.map((p, idx) => (
+                      <td key={idx} className="py-3 px-4 text-right font-mono text-slate-200 whitespace-nowrap">
+                        {formatMultiple(getInventoryTurnover(p))}
+                      </td>
+                    ))}
+                  </tr>
+                  <tr className="hover:bg-navy-800/30">
+                    <td className="py-3 px-4 font-medium text-slate-300 sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06]">
+                      Receivables Turnover
+                      <div className="text-[10px] text-slate-500 font-mono">Revenue / Trade Receivables</div>
+                    </td>
+                    {activePeriods.map((p, idx) => (
+                      <td key={idx} className="py-3 px-4 text-right font-mono text-slate-200 whitespace-nowrap">
+                        {formatMultiple(getReceivablesTurnover(p))}
+                      </td>
+                    ))}
+                  </tr>
+                </>
+              )}
 
               {/* VALUATION MULTIPLES */}
               <tr className="bg-navy-950/80">
@@ -894,28 +918,32 @@ export const FinancialRatiosView: React.FC<FinancialRatiosViewProps> = ({
                   </td>
                 ))}
               </tr>
-              <tr className="hover:bg-navy-800/30">
-                <td className="py-3 px-4 font-medium text-slate-300 sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06]">
-                  EV / EBITDA
-                  <div className="text-[10px] text-slate-500 font-mono">Enterprise Value / (Operating Income + D&A)</div>
-                </td>
-                {activePeriods.map((p, idx) => (
-                  <td key={idx} className="py-3 px-4 text-right font-mono text-slate-200">
-                    {formatMultiple(getEvToEbitda(p))}
-                  </td>
-                ))}
-              </tr>
-              <tr className="hover:bg-navy-800/30">
-                <td className="py-3 px-4 font-medium text-slate-300 sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06]">
-                  EV / Revenue
-                  <div className="text-[10px] text-slate-500 font-mono">Enterprise Value / Revenue</div>
-                </td>
-                {activePeriods.map((p, idx) => (
-                  <td key={idx} className="py-3 px-4 text-right font-mono text-slate-200">
-                    {formatMultiple(getEvToRevenue(p))}
-                  </td>
-                ))}
-              </tr>
+              {!isBank && (
+                <>
+                  <tr className="hover:bg-navy-800/30">
+                    <td className="py-3 px-4 font-medium text-slate-300 sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06]">
+                      EV / EBITDA
+                      <div className="text-[10px] text-slate-500 font-mono">Enterprise Value / (Operating Income + D&A)</div>
+                    </td>
+                    {activePeriods.map((p, idx) => (
+                      <td key={idx} className="py-3 px-4 text-right font-mono text-slate-200 whitespace-nowrap">
+                        {formatMultiple(getEvToEbitda(p))}
+                      </td>
+                    ))}
+                  </tr>
+                  <tr className="hover:bg-navy-800/30">
+                    <td className="py-3 px-4 font-medium text-slate-300 sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06]">
+                      EV / Revenue
+                      <div className="text-[10px] text-slate-500 font-mono">Enterprise Value / Revenue</div>
+                    </td>
+                    {activePeriods.map((p, idx) => (
+                      <td key={idx} className="py-3 px-4 text-right font-mono text-slate-200 whitespace-nowrap">
+                        {formatMultiple(getEvToRevenue(p))}
+                      </td>
+                    ))}
+                  </tr>
+                </>
+              )}
               <tr className="hover:bg-navy-800/30">
                 <td className="py-3 px-4 font-medium text-slate-300 sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06]">
                   Price-to-Book (P/B)
@@ -938,17 +966,19 @@ export const FinancialRatiosView: React.FC<FinancialRatiosViewProps> = ({
                   </td>
                 ))}
               </tr>
-              <tr className="hover:bg-navy-800/30">
-                <td className="py-3 px-4 font-medium text-slate-300 sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06]">
-                  FCF Yield %
-                  <div className="text-[10px] text-slate-500 font-mono">Free Cash Flow / Market Cap</div>
-                </td>
-                {activePeriods.map((p, idx) => (
-                  <td key={idx} className="py-3 px-4 text-right font-mono text-emerald-400 font-semibold">
-                    {formatPercent(getFcfYield(p))}
+              {!isBank && (
+                <tr className="hover:bg-navy-800/30">
+                  <td className="py-3 px-4 font-medium text-slate-300 sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06]">
+                    FCF Yield %
+                    <div className="text-[10px] text-slate-500 font-mono">Free Cash Flow / Market Cap</div>
                   </td>
-                ))}
-              </tr>
+                  {activePeriods.map((p, idx) => (
+                    <td key={idx} className="py-3 px-4 text-right font-mono text-emerald-400 font-semibold whitespace-nowrap">
+                      {formatPercent(getFcfYield(p))}
+                    </td>
+                  ))}
+                </tr>
+              )}
             </tbody>
           </table>
         </div>

@@ -53,6 +53,8 @@ interface RecommendationPayload {
   verdict: string;
   rating: string;
   rating_color: string;
+  quantitative_signal?: string;
+  signal_color?: string;
   score: number;
   composite_score: number;
   current_price: number | null;
@@ -119,6 +121,18 @@ interface VerdictOwnershipViewProps {
   onSelectTicker?: (ticker: string) => void;
 }
 
+export function toQuantitativeSignal(score?: number | null, fallbackVerdict?: string | null): 'Constructive' | 'Neutral' | 'Cautious' {
+  if (score !== undefined && score !== null && Number.isFinite(score)) {
+    if (score >= 70) return 'Constructive';
+    if (score >= 45) return 'Neutral';
+    return 'Cautious';
+  }
+  const v = (fallbackVerdict || '').toUpperCase();
+  if (v === 'CONSTRUCTIVE' || v === 'STRONG BUY' || v === 'BUY') return 'Constructive';
+  if (v === 'CAUTIOUS' || v === 'SELL' || v === 'STRONG SELL') return 'Cautious';
+  return 'Neutral';
+}
+
 export function getRatingBadgeStyles(verdict?: string | null): {
   pill: string;
   text: string;
@@ -126,7 +140,7 @@ export function getRatingBadgeStyles(verdict?: string | null): {
   bar: string;
 } {
   const v = (verdict || '').toUpperCase();
-  if (v === 'STRONG BUY') {
+  if (v === 'CONSTRUCTIVE' || v === 'STRONG BUY') {
     return {
       pill: 'bg-emerald-500/15 text-emerald-400 border-emerald-500/40',
       text: 'text-emerald-400',
@@ -142,7 +156,7 @@ export function getRatingBadgeStyles(verdict?: string | null): {
       bar: 'bg-green-500',
     };
   }
-  if (v === 'HOLD') {
+  if (v === 'NEUTRAL' || v === 'HOLD') {
     return {
       pill: 'bg-amber-500/15 text-amber-400 border-amber-500/40',
       text: 'text-amber-400',
@@ -150,12 +164,12 @@ export function getRatingBadgeStyles(verdict?: string | null): {
       bar: 'bg-amber-500',
     };
   }
-  if (v === 'SELL') {
+  if (v === 'CAUTIOUS' || v === 'SELL') {
     return {
-      pill: 'bg-orange-500/15 text-orange-400 border-orange-500/40',
-      text: 'text-orange-400',
-      stroke: '#f97316',
-      bar: 'bg-orange-500',
+      pill: 'bg-rose-500/15 text-rose-400 border-rose-500/40',
+      text: 'text-rose-400',
+      stroke: '#f43f5e',
+      bar: 'bg-rose-500',
     };
   }
   return {
@@ -346,7 +360,10 @@ export const VerdictOwnershipView: React.FC<VerdictOwnershipViewProps> = ({ tick
 
   const currency = recData?.currency || ownData?.currency || (sym.endsWith('.NS') ? 'INR' : 'USD');
   const unitLabel = ownData?.unit || (currency === 'INR' ? '₹ Cr' : '$ M');
-  const styles = getRatingBadgeStyles(recData?.verdict);
+  const quantSignal = recData
+    ? recData.quantitative_signal || toQuantitativeSignal(recData.score, recData.verdict)
+    : undefined;
+  const styles = getRatingBadgeStyles(quantSignal || recData?.verdict);
   const scoreVal = recData?.score ?? 50;
 
   // SVG Semi-circle gauge geometry
@@ -449,13 +466,13 @@ export const VerdictOwnershipView: React.FC<VerdictOwnershipViewProps> = ({ tick
                 Section A • Quantitative Scoring Model
               </span>
               <h2 className="text-base sm:text-lg font-bold text-white mt-0.5">
-                Data-Driven Buy / Hold / Sell Recommendation
+                Quantitative Multi-Factor Scorecard (Informational Only)
               </h2>
             </div>
             <span
               className={`inline-flex items-center gap-2 px-4 py-1.5 rounded-full text-sm font-mono font-bold border ${styles.pill} self-start sm:self-auto`}
             >
-              <span>{recData.verdict}</span>
+              <span>{quantSignal || toQuantitativeSignal(recData.score, recData.verdict)}</span>
               <span className="opacity-75">•</span>
               <span className="tabular-nums">{recData.score.toFixed(1)}/100</span>
             </span>

@@ -367,8 +367,10 @@ def get_sector_peers(symbol: str, db: Session) -> Dict[str, Any]:
     )
 
     if is_generic_label(sector) or is_generic_label(industry):
+        exec_info = ThreadPoolExecutor(max_workers=1)
         try:
-            t_info = yf.Ticker(clean_sym).info or {}
+            fut_info = exec_info.submit(lambda: yf.Ticker(clean_sym).info or {})
+            t_info = fut_info.result(timeout=4.0)
             sector, industry = resolve_sector_and_industry(
                 clean_sym,
                 company_name=t_info.get("longName") or t_info.get("shortName") or resolved_name,
@@ -379,6 +381,8 @@ def get_sector_peers(symbol: str, db: Session) -> Dict[str, Any]:
                 resolved_name = resolve_company_display_name(clean_sym, t_info.get("longName") or t_info.get("shortName"))
         except Exception:
             pass
+        finally:
+            exec_info.shutdown(wait=False)
 
     orm_dirty = False
     if resolved_name and resolved_name != target_orm.company_name:
@@ -398,12 +402,16 @@ def get_sector_peers(symbol: str, db: Session) -> Dict[str, Any]:
 
     target_mcap = target_pm.get("market_cap") or target_quote.get("market_cap") or target_quote.get("marketCap")
     if not target_mcap:
+        exec_mcap = ThreadPoolExecutor(max_workers=1)
         try:
-            t_obj = yf.Ticker(clean_sym)
-            if hasattr(t_obj, "fast_info") and getattr(t_obj.fast_info, "market_cap", None):
-                target_mcap = float(t_obj.fast_info.market_cap)
+            fut_mc = exec_mcap.submit(lambda: getattr(yf.Ticker(clean_sym).fast_info, "market_cap", None))
+            mc_val = fut_mc.result(timeout=3.0)
+            if mc_val:
+                target_mcap = float(mc_val)
         except Exception:
             pass
+        finally:
+            exec_mcap.shutdown(wait=False)
 
     # 3. Hydrate existing flagship peers in DB immediately and seed missing peers only when DB lacks sector coverage
     flagship_peers = get_flagship_peers_for(
@@ -500,8 +508,12 @@ def get_sector_peers(symbol: str, db: Session) -> Dict[str, Any]:
     sector_or_clauses = []
     if not is_generic_label(sector):
         sector_or_clauses.append(func.lower(Company.sector).like(f"%{sector.lower()}%"))
+        if "financial" in sector.lower():
+            sector_or_clauses.append(func.lower(Company.sector).like("%financial%"))
     if not is_generic_label(industry):
         sector_or_clauses.append(func.lower(Company.industry).like(f"%{industry.lower()}%"))
+        if "bank" in industry.lower():
+            sector_or_clauses.append(func.lower(Company.industry).like("%bank%"))
     if flagship_peers:
         sector_or_clauses.append(func.upper(Company.symbol).in_(flagship_peers))
 

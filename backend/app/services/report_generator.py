@@ -13,7 +13,7 @@ Generates publication-quality 2-3 page institutional equity research reports:
 
 import io
 import concurrent.futures
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import List, Dict, Any, Optional
 import logging
 
@@ -31,9 +31,14 @@ from google.genai import types
 from app.core.config import settings
 from app.models.company import Company
 from app.models.dataset import FinancialPeriod, RagChunk
-from app.services.dcf_engine import calculate_dcf, DCFResponse
+from app.services.dcf_engine import calculate_dcf, DCFResponse, _is_bank_or_nbfc
 from app.services.risk_engine import calculate_risk_intelligence, RiskIntelligenceResponse
-from app.services.recommendation_engine import calculate_recommendation, _is_financial_sector
+from app.services.recommendation_engine import (
+    calculate_recommendation,
+    _is_financial_sector,
+    to_quantitative_signal,
+    DISCLAIMER_TEXT,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -378,10 +383,18 @@ def generate_executive_thesis(
             if is_bank
             else f"a {conversion_status} cash conversion profile of {fcf_conv} FCF/Net Income."
         )
+        model_label = "BFSI Excess Return framework" if is_bank else "DCF framework"
+        sig_label, _ = to_quantitative_signal(50.0)
+        if rating in ("STRONG BUY", "BUY"):
+            sig_label = "Constructive"
+        elif rating in ("HOLD",):
+            sig_label = "Neutral"
+        elif rating in ("SELL", "STRONG SELL"):
+            sig_label = "Cautious"
         para2 = (
             f"From an institutional valuation perspective, our intrinsic valuation model establishes a fair value reference of {intrinsic_str} "
-            f"per share versus the current market price of {market_price_str}, indicating an implied {direction} of {upside_pct:.2f}% under the DCF framework, "
-            f"while FinSight's unified 5-pillar quantitative model assigns a formal {rating} stance. "
+            f"per share versus the current market price of {market_price_str}, indicating an implied {direction} of {upside_pct:.2f}% under the {model_label}, "
+            f"while FinSight's unified 5-pillar quantitative scorecard registers a {sig_label} signal (informational only). "
             f"FinSight AI assigns a composite Risk Score of {risk_score:.0f}/100 ({risk_level} Risk), characterized by {quality_clause} "
             f"Multiples stand at {pe_str} trailing P/E ({valuation_comment}), framing the risk-reward balance on capital efficiency and execution."
         )
@@ -433,10 +446,11 @@ def generate_executive_thesis(
                 f"Draft a rigorous 2-paragraph Executive Investment Thesis for {company.company_name} ({symbol}).\n\n"
                 f"KEY FINANCIAL FACTS:\n"
                 f"{sector_facts}"
+                f"- Valuation Model: {'BFSI Excess Return Model' if is_bank else '10-Year 2-Stage FCFF DCF'}\n"
                 f"- Current Market Price: {currency} {dcf.current_price}\n"
-                f"- DCF Intrinsic Fair Value: {currency} {dcf.intrinsic_value} (Implied Upside/Downside: {dcf.upside_downside_pct}%)\n"
-                f"- Unified FinSight Investment Stance: {rating}\n"
-                f"- Historical Growth: {dcf.historical_cagr * 100:.1f}%, WACC: {dcf.wacc * 100:.1f}%, Terminal Growth: {dcf.terminal_growth_rate * 100:.1f}%\n"
+                f"- Intrinsic Fair Value: {currency} {dcf.intrinsic_value} (Implied Upside/Downside: {dcf.upside_downside_pct}%)\n"
+                f"- Quantitative Signal (Informational Only): {'Constructive' if rating in ('STRONG BUY', 'BUY') else ('Neutral' if rating == 'HOLD' else 'Cautious')} (Never give investment advice or BUY/SELL commands)\n"
+                f"- Historical Growth: {dcf.historical_cagr * 100:.1f}%, {'Cost of Equity (Ke)' if is_bank else 'WACC'}: {(getattr(dcf, 'cost_of_equity', None) or dcf.wacc) * 100:.1f}%, Terminal Growth: {dcf.terminal_growth_rate * 100:.1f}%\n"
                 f"- Overall Risk Score: {risk_score}/100 ({risk_level})\n\n"
                 f"ADDITIONAL RAG CONTEXT:\n{rag_context}\n\n"
                 f"Write in authoritative, institutional prose citing ONLY the provided verified figures (write N/A if unavailable; never invent metrics). Do NOT use markdown asterisks or bullet points. "
@@ -474,6 +488,29 @@ def generate_executive_thesis(
 
     # 3. Clean Deterministic Thesis Fallback
     return _build_deterministic_thesis()
+
+
+def _format_ist_timestamp(quote: Dict[str, Any], company: Company) -> str:
+    """Formats quote/sync timestamp in IST (e.g. '06 Dec 2026, 15:30 IST')."""
+    ist = timezone(timedelta(hours=5, minutes=30))
+    dt: Optional[datetime] = None
+    rmt = quote.get("regularMarketTime")
+    if rmt is not None:
+        try:
+            dt = datetime.fromtimestamp(float(rmt), tz=timezone.utc).astimezone(ist)
+        except Exception:
+            dt = None
+    if dt is None and getattr(company, "last_synced_at", None):
+        try:
+            synced = company.last_synced_at
+            if synced.tzinfo is None:
+                synced = synced.replace(tzinfo=timezone.utc)
+            dt = synced.astimezone(ist)
+        except Exception:
+            dt = None
+    if dt is None:
+        dt = datetime.now(ist)
+    return dt.strftime("%d %b %Y, %H:%M IST")
 
 
 # -------------------------------------------------------------
@@ -546,9 +583,15 @@ def get_report_preview_data(
             for r in sens_matrix.matrix:
                 sens_vals.extend([v for v in r if v is not None and isinstance(v, (int, float))])
 
-        worst_price = scenarios_meta.get("worst_case_price")
-        best_price = scenarios_meta.get("best_case_price")
-        base_price = scenarios_meta.get("base_case_price") or dcf.intrinsic_value
+        # Single Source of Truth: always anchor Base Case on live DCF / BFSI Excess Return engine
+        base_price = round(float(dcf.intrinsic_value), 2)
+        positive_sens = [float(v) for v in sens_vals if v and float(v) > 0]
+        if positive_sens:
+            worst_price = round(min(positive_sens), 2)
+            best_price = round(max(positive_sens), 2)
+        else:
+            worst_price = round(base_price * 0.85, 2)
+            best_price = round(base_price * 1.20, 2)
 
         if worst_price is None and sens_vals:
             worst_price = min(sens_vals)
@@ -589,6 +632,19 @@ def get_report_preview_data(
             "historical_median_pe": scenarios_meta.get("historical_median_pe") or risk.pillars.get("valuation_stretch", {}).get("historical_avg_pe"),
         }
 
+        rec_score = rec_payload.get("score") if rec_payload else None
+        q_signal = (rec_payload or {}).get("quantitative_signal")
+        q_signal_color = (rec_payload or {}).get("signal_color")
+        if not q_signal:
+            q_signal, q_signal_color = to_quantitative_signal(float(rec_score) if rec_score is not None else 50.0)
+
+        latest_annual_p = target_periods[-1] if target_periods else (sorted_annual[-1] if sorted_annual else None)
+        fundamentals_through = (
+            (latest_annual_p.fiscal_period or f"FY{latest_annual_p.fiscal_year}")
+            if latest_annual_p else "Latest Filing"
+        )
+        price_as_of = _format_ist_timestamp(quote, company)
+
         return {
             "company_name": company.company_name,
             "symbol": company.symbol or company.ticker,
@@ -600,13 +656,30 @@ def get_report_preview_data(
             "upside_downside_pct": dcf.upside_downside_pct,
             "rating_stance": rating,
             "rating_color": rating_color,
-            "recommendation_score": rec_payload.get("score") if rec_payload else None,
+            "quantitative_signal": q_signal,
+            "signal_color": q_signal_color,
+            "recommendation_score": rec_score,
+            "price_as_of": price_as_of,
+            "fundamentals_through": fundamentals_through,
+            "disclaimer": DISCLAIMER_TEXT,
             "thesis": thesis,
             "dcf_summary": {
+                "valuation_model": getattr(dcf, "valuation_model", "FCFF_DCF"),
+                "is_bfsi": getattr(dcf, "valuation_model", "FCFF_DCF") == "BANK_EXCESS_RETURN" or _is_bank_or_nbfc(company),
                 "wacc": dcf.wacc,
+                "cost_of_equity": getattr(dcf, "cost_of_equity", None) or dcf.wacc,
                 "terminal_growth_rate": dcf.terminal_growth_rate,
                 "growth_rate": dcf.growth_rate,
                 "enterprise_value": format_currency_amount(dcf.enterprise_value, currency),
+                "equity_value": format_currency_amount(getattr(dcf, "equity_value", dcf.enterprise_value), currency),
+                "book_equity_base": format_currency_amount(getattr(dcf, "book_equity_base", None), currency) if getattr(dcf, "book_equity_base", None) is not None else None,
+                "pv_cash_flows": format_currency_amount(getattr(dcf, "pv_cash_flows", None), currency) if getattr(dcf, "pv_cash_flows", None) is not None else None,
+                "pv_terminal_value": format_currency_amount(getattr(dcf, "pv_terminal_value", None), currency) if getattr(dcf, "pv_terminal_value", None) is not None else None,
+                "terminal_value_raw": getattr(dcf, "terminal_value", None),
+                "roe_assumed": getattr(dcf, "roe_assumed", None),
+                "terminal_roe": getattr(dcf, "terminal_roe", None),
+                "turnaround_mode": bool(getattr(dcf, "turnaround_mode", False)),
+                "turnaround_note": getattr(dcf, "turnaround_note", None),
                 "net_debt": format_currency_amount(dcf.net_debt, currency),
                 "intrinsic_value": format_per_share(dcf.intrinsic_value, currency)
             },
@@ -614,6 +687,8 @@ def get_report_preview_data(
             "risk_summary": {
                 "overall_score": risk.overall_score,
                 "risk_level": risk.risk_level,
+                "is_bfsi": bool(getattr(risk, "is_bfsi", False)),
+                "bfsi_metrics": getattr(risk, "bfsi_metrics", None),
                 "pillars": risk.pillars,
                 "watchpoints": [wp.model_dump() for wp in risk.watchpoints]
             },
@@ -762,10 +837,28 @@ def generate_pdf_report(
         dcf = calculate_dcf(company, periods)
     if risk is None:
         risk = calculate_risk_intelligence(company, periods, skip_ai=True)
-    rating, rating_color, _ = _resolve_unified_rating(company, periods, db, dcf.upside_downside_pct)
+    rating, rating_color, rec_payload = _resolve_unified_rating(company, periods, db, dcf.upside_downside_pct)
+    rec_score = (rec_payload or {}).get("score")
+    q_signal = (rec_payload or {}).get("quantitative_signal")
+    q_sig_color_key = (rec_payload or {}).get("signal_color")
+    if not q_signal:
+        q_signal, q_sig_color_key = to_quantitative_signal(float(rec_score) if rec_score is not None else 50.0)
+    q_sig_hex = "#059669" if q_sig_color_key == "emerald" else ("#D97706" if q_sig_color_key == "amber" else "#DC2626")
+
     thesis_text = generate_executive_thesis(company, periods, dcf, risk, db, timeout_seconds=8.0, rating_override=rating)
     quote = (company.metadata_json or {}).get("quote") or {}
-    is_bank = _is_financial_sector(company, quote, symbol)
+    is_bank = (
+        getattr(dcf, "valuation_model", "FCFF_DCF") == "BANK_EXCESS_RETURN"
+        or _is_bank_or_nbfc(company)
+        or _is_financial_sector(company, quote, symbol)
+    )
+    annual_ps = sorted(
+        [p for p in periods if p.fiscal_year is not None and getattr(p, "statement_type", "") != "quarterly"],
+        key=lambda x: x.fiscal_year or 0,
+    )
+    latest_ann = annual_ps[-1] if annual_ps else None
+    fundamentals_through = (latest_ann.fiscal_period or f"FY{latest_ann.fiscal_year}") if latest_ann else "Latest Filing"
+    price_as_of = _format_ist_timestamp(quote, company)
 
     story = []
 
@@ -776,8 +869,8 @@ def generate_pdf_report(
         [
             Paragraph(f"<b>{company.company_name}</b>", style_brand),
             Paragraph(
-                f"<font color='{rating_color}'><b>{rating}</b></font><br/>"
-                f"<font size=8 color='#64748B'>FinSight Institutional Rating</font>",
+                f"<font color='{q_sig_hex}'><b>{q_signal.upper()}</b></font><br/>"
+                f"<font size=8 color='#64748B'>Quantitative Signal (Informational)</font>",
                 ParagraphStyle("RatingBox", fontName="Helvetica-Bold", fontSize=11, leading=14, alignment=2)
             )
         ],
@@ -787,8 +880,8 @@ def generate_pdf_report(
                 style_ticker
             ),
             Paragraph(
-                f"<font size=8 color='#64748B'>Report Date: {datetime.now(timezone.utc).strftime('%d %B %Y')}</font>",
-                ParagraphStyle("DateBox", fontName="Helvetica", fontSize=8, leading=11, alignment=2)
+                f"<font size=7.5 color='#64748B'>Price as of {price_as_of}<br/>Fundamentals through {fundamentals_through}</font>",
+                ParagraphStyle("DateBox", fontName="Helvetica", fontSize=7.5, leading=10, alignment=2)
             )
         ]
     ]
@@ -809,19 +902,27 @@ def generate_pdf_report(
     upside_sign = "+" if dcf.upside_downside_pct >= 0 else ""
     upside_str = f"{upside_sign}{dcf.upside_downside_pct:.2f}%"
 
+    ke_val = getattr(dcf, "cost_of_equity", None) or dcf.wacc
+    is_turnaround = bool(getattr(dcf, "turnaround_mode", False))
+    term_roe_val = getattr(dcf, "terminal_roe", None)
     metrics_strip = [
         [
             Paragraph("<b>MARKET PRICE</b>", ParagraphStyle("M1", fontSize=7, leading=9, textColor=colors.HexColor("#64748B"), alignment=1)),
-            Paragraph("<b>DCF TARGET</b>", ParagraphStyle("M2", fontSize=7, leading=9, textColor=colors.HexColor("#64748B"), alignment=1)),
+            Paragraph("<b>EXCESS RETURN TARGET</b>" if is_bank else "<b>DCF TARGET</b>", ParagraphStyle("M2", fontSize=7, leading=9, textColor=colors.HexColor("#64748B"), alignment=1)),
             Paragraph("<b>IMPLIED UPSIDE</b>", ParagraphStyle("M3", fontSize=7, leading=9, textColor=colors.HexColor("#64748B"), alignment=1)),
-            Paragraph("<b>WACC / TG</b>", ParagraphStyle("M4", fontSize=7, leading=9, textColor=colors.HexColor("#64748B"), alignment=1)),
+            Paragraph("<b>Ke / TERM. ROE</b>" if is_bank else "<b>WACC / TG</b>", ParagraphStyle("M4", fontSize=7, leading=9, textColor=colors.HexColor("#64748B"), alignment=1)),
             Paragraph("<b>RISK SCORE</b>", ParagraphStyle("M5", fontSize=7, leading=9, textColor=colors.HexColor("#64748B"), alignment=1)),
         ],
         [
             Paragraph(f"<b>{price_str}</b>", ParagraphStyle("V1", fontName="Helvetica-Bold", fontSize=11, leading=14, textColor=colors.HexColor("#0F172A"), alignment=1)),
             Paragraph(f"<b>{target_str}</b>", ParagraphStyle("V2", fontName="Helvetica-Bold", fontSize=11, leading=14, textColor=colors.HexColor("#2563EB"), alignment=1)),
-            Paragraph(f"<b><font color='{rating_color}'>{upside_str}</font></b>", ParagraphStyle("V3", fontName="Helvetica-Bold", fontSize=11, leading=14, alignment=1)),
-            Paragraph(f"<b>{dcf.wacc*100:.1f}% / {dcf.terminal_growth_rate*100:.1f}%</b>", ParagraphStyle("V4", fontName="Helvetica-Bold", fontSize=10, leading=14, textColor=colors.HexColor("#0F172A"), alignment=1)),
+            Paragraph(f"<b><font color='{q_sig_hex}'>{upside_str}</font></b>", ParagraphStyle("V3", fontName="Helvetica-Bold", fontSize=11, leading=14, alignment=1)),
+            Paragraph(
+                f"<b>{ke_val*100:.1f}% / {'TV=0' if is_turnaround else (f'{term_roe_val*100:.1f}%' if term_roe_val else f'{dcf.terminal_growth_rate*100:.1f}%')}</b>"
+                if is_bank
+                else f"<b>{dcf.wacc*100:.1f}% / {dcf.terminal_growth_rate*100:.1f}%</b>",
+                ParagraphStyle("V4", fontName="Helvetica-Bold", fontSize=10, leading=14, textColor=colors.HexColor("#0F172A"), alignment=1)
+            ),
             Paragraph(f"<b>{risk.overall_score} ({risk.risk_level})</b>", ParagraphStyle("V5", fontName="Helvetica-Bold", fontSize=10, leading=14, textColor=colors.HexColor("#0F172A"), alignment=1)),
         ]
     ]
@@ -947,45 +1048,92 @@ def generate_pdf_report(
     story.append(Paragraph("DCF VALUATION & SCENARIO ANALYSIS", style_section_heading))
     story.append(HRFlowable(width="100%", thickness=1, color=colors.HexColor("#E2E8F0"), spaceBefore=2, spaceAfter=6))
 
-    # DCF Parameters breakdown
-    dcf_grid = [
-        [
-            Paragraph("<b>Parameter</b>", style_table_header),
-            Paragraph("<b>Model Input</b>", style_table_header),
-            Paragraph("<b>Valuation Output</b>", style_table_header),
-            Paragraph("<b>Figure</b>", style_table_header),
-        ],
-        [
-            Paragraph("Projected FCF Growth (5Y)", style_table_cell),
-            Paragraph(f"{dcf.growth_rate * 100:.2f}%", style_table_cell),
-            Paragraph("PV of 5Y Cash Flows", style_table_cell),
-            Paragraph(format_currency_amount(dcf.pv_cash_flows, currency), style_table_cell_bold),
-        ],
-        [
-            Paragraph("WACC (Cost of Capital)", style_table_cell),
-            Paragraph(f"{dcf.wacc * 100:.2f}%", style_table_cell),
-            Paragraph("PV of Terminal Value", style_table_cell),
-            Paragraph(format_currency_amount(dcf.pv_terminal_value, currency), style_table_cell_bold),
-        ],
-        [
-            Paragraph("Terminal Growth Rate", style_table_cell),
-            Paragraph(f"{dcf.terminal_growth_rate * 100:.2f}%", style_table_cell),
-            Paragraph("Enterprise Value (EV)", style_table_cell),
-            Paragraph(format_currency_amount(dcf.enterprise_value, currency), style_table_cell_bold),
-        ],
-        [
-            Paragraph("Base Free Cash Flow", style_table_cell),
-            Paragraph(format_currency_amount(dcf.fcf_base, currency), style_table_cell),
-            Paragraph("Net Debt (Debt - Cash)", style_table_cell),
-            Paragraph(format_currency_amount(dcf.net_debt, currency), style_table_cell),
-        ],
-        [
-            Paragraph("Historical Growth Benchmark", style_table_cell),
-            Paragraph(f"{dcf.historical_cagr * 100:.2f}% CAGR", style_table_cell),
-            Paragraph("<b>DCF Intrinsic Fair Value</b>", style_table_cell_bold),
-            Paragraph(f"<b>{format_per_share(dcf.intrinsic_value, currency)}</b>", style_table_cell_bold),
-        ],
-    ]
+    # Valuation Parameters breakdown (BFSI Excess Return vs Non-BFSI FCFF DCF)
+    if is_bank:
+        bv0 = getattr(dcf, "book_equity_base", None)
+        eq_val = getattr(dcf, "equity_value", dcf.enterprise_value)
+        roe_a = getattr(dcf, "roe_assumed", None)
+        pv_tv_str = (
+            "₹0 (Turnaround Guardrail)" if (is_turnaround and dcf.pv_terminal_value == 0)
+            else format_currency_amount(dcf.pv_terminal_value, currency)
+        )
+        dcf_grid = [
+            [
+                Paragraph("<b>Parameter</b>", style_table_header),
+                Paragraph("<b>Model Input</b>", style_table_header),
+                Paragraph("<b>Valuation Output</b>", style_table_header),
+                Paragraph("<b>Figure</b>", style_table_header),
+            ],
+            [
+                Paragraph("Valuation Architecture", style_table_cell),
+                Paragraph("BFSI Excess Return Model", style_table_cell),
+                Paragraph("Common Book Equity (BV0)", style_table_cell),
+                Paragraph(format_currency_amount(bv0, currency) if bv0 is not None else "N/A", style_table_cell_bold),
+            ],
+            [
+                Paragraph("Cost of Equity (Ke)", style_table_cell),
+                Paragraph(f"{ke_val * 100:.1f}%", style_table_cell),
+                Paragraph("PV of 5Y Excess Returns", style_table_cell),
+                Paragraph(format_currency_amount(dcf.pv_cash_flows, currency), style_table_cell_bold),
+            ],
+            [
+                Paragraph("Assumed Starting ROE", style_table_cell),
+                Paragraph(f"{roe_a * 100:.1f}%" if roe_a is not None else "N/A", style_table_cell),
+                Paragraph("PV of Terminal Excess Value", style_table_cell),
+                Paragraph(pv_tv_str, style_table_cell_bold),
+            ],
+            [
+                Paragraph("Terminal Guardrail / ROE", style_table_cell),
+                Paragraph("TV = 0 (Turnaround)" if is_turnaround else (f"{term_roe_val * 100:.1f}%" if term_roe_val else f"{dcf.terminal_growth_rate * 100:.1f}%"), style_table_cell),
+                Paragraph("Total Equity Value", style_table_cell),
+                Paragraph(format_currency_amount(eq_val, currency), style_table_cell_bold),
+            ],
+            [
+                Paragraph("Diluted Equity Horizon", style_table_cell),
+                Paragraph(f"{getattr(dcf, 'projection_years', 5)} Years", style_table_cell),
+                Paragraph("<b>Excess Return Fair Value</b>", style_table_cell_bold),
+                Paragraph(f"<b>{format_per_share(dcf.intrinsic_value, currency)}</b>", style_table_cell_bold),
+            ],
+        ]
+    else:
+        dcf_grid = [
+            [
+                Paragraph("<b>Parameter</b>", style_table_header),
+                Paragraph("<b>Model Input</b>", style_table_header),
+                Paragraph("<b>Valuation Output</b>", style_table_header),
+                Paragraph("<b>Figure</b>", style_table_header),
+            ],
+            [
+                Paragraph("Projected FCF Growth (5Y)", style_table_cell),
+                Paragraph(f"{dcf.growth_rate * 100:.2f}%", style_table_cell),
+                Paragraph("PV of 5Y Cash Flows", style_table_cell),
+                Paragraph(format_currency_amount(dcf.pv_cash_flows, currency), style_table_cell_bold),
+            ],
+            [
+                Paragraph("WACC (Cost of Capital)", style_table_cell),
+                Paragraph(f"{dcf.wacc * 100:.2f}%", style_table_cell),
+                Paragraph("PV of Terminal Value", style_table_cell),
+                Paragraph(format_currency_amount(dcf.pv_terminal_value, currency), style_table_cell_bold),
+            ],
+            [
+                Paragraph("Terminal Growth Rate", style_table_cell),
+                Paragraph(f"{dcf.terminal_growth_rate * 100:.2f}%", style_table_cell),
+                Paragraph("Enterprise Value (EV)", style_table_cell),
+                Paragraph(format_currency_amount(dcf.enterprise_value, currency), style_table_cell_bold),
+            ],
+            [
+                Paragraph("Base Free Cash Flow", style_table_cell),
+                Paragraph(format_currency_amount(dcf.fcf_base, currency), style_table_cell),
+                Paragraph("Net Debt (Debt - Cash)", style_table_cell),
+                Paragraph(format_currency_amount(dcf.net_debt, currency), style_table_cell),
+            ],
+            [
+                Paragraph("Historical Growth Benchmark", style_table_cell),
+                Paragraph(f"{dcf.historical_cagr * 100:.2f}% CAGR", style_table_cell),
+                Paragraph("<b>DCF Intrinsic Fair Value</b>", style_table_cell_bold),
+                Paragraph(f"<b>{format_per_share(dcf.intrinsic_value, currency)}</b>", style_table_cell_bold),
+            ],
+        ]
     t_dcf = Table(dcf_grid, colWidths=[140, 100, 160, 140])
     t_dcf.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0F172A")),
@@ -1010,12 +1158,18 @@ def generate_pdf_report(
     p3 = risk.pillars.get("valuation_stretch", {})
     p4 = risk.pillars.get("earnings_quality", {})
 
+    bfsi_m = getattr(risk, "bfsi_metrics", None) or {}
+    use_bfsi_risk = bool(is_bank and (getattr(risk, "is_bfsi", False) or bfsi_m))
     p1_ic = p1.get("interest_coverage")
     p1_ic_str = format_multiple_text(p1_ic, "x", "N/A")
     p1_detail = (
-        f"Banking Balance Sheet Structure &bull; Current P/B: {format_multiple_text(quote.get('priceToBook'), 'x', 'N/A')} &bull; Leverage Metrics: N/A for Banks"
-        if is_bank
-        else f"D/E: {format_multiple_text(p1.get('debt_to_equity'), 'x')} &bull; Interest Coverage: {p1_ic_str} &bull; Current Ratio: {format_multiple_text(p1.get('current_ratio'), '')}"
+        f"Common Equity Growth: {bfsi_m.get('common_equity_growth_pct', 'N/A')}% YoY &bull; P/B: {format_multiple_text(bfsi_m.get('price_to_book') or quote.get('priceToBook'), 'x', 'N/A')}"
+        if use_bfsi_risk
+        else (
+            f"Banking Balance Sheet Structure &bull; Current P/B: {format_multiple_text(quote.get('priceToBook'), 'x', 'N/A')} &bull; Leverage Metrics: N/A for Banks"
+            if is_bank
+            else f"D/E: {format_multiple_text(p1.get('debt_to_equity'), 'x')} &bull; Interest Coverage: {p1_ic_str} &bull; Current Ratio: {format_multiple_text(p1.get('current_ratio'), '')}"
+        )
     )
 
     risk_table_data = [
@@ -1026,28 +1180,43 @@ def generate_pdf_report(
             Paragraph("<b>Key Quantitative Metric / Assessment</b>", style_table_header),
         ],
         [
-            Paragraph("<b>1. Capital & Balance Sheet</b>" if is_bank else "<b>1. Leverage & Liquidity</b>", style_table_cell_bold),
+            Paragraph("<b>1. Common Equity Growth</b>" if use_bfsi_risk else ("<b>1. Capital & Balance Sheet</b>" if is_bank else "<b>1. Leverage & Liquidity</b>"), style_table_cell_bold),
             Paragraph(f"{p1.get('pillar_score', 'N/A')}/100", style_table_cell),
             Paragraph(f"<b>{p1.get('risk_level', 'N/A')}</b>", style_table_cell),
             Paragraph(p1_detail, style_table_cell),
         ],
         [
-            Paragraph("<b>2. Margin Stability</b>", style_table_cell_bold),
+            Paragraph("<b>2. ROE vs. Ke Spread</b>" if use_bfsi_risk else "<b>2. Margin Stability</b>", style_table_cell_bold),
             Paragraph(f"{p2.get('pillar_score', 'N/A')}/100", style_table_cell),
             Paragraph(f"<b>{p2.get('risk_level', 'N/A')}</b>", style_table_cell),
-            Paragraph(f"OPM Std Dev: {p2.get('opm_std_dev', 'N/A')}% &bull; Latest Revenue Growth: {p2.get('latest_revenue_growth_pct', 'N/A')}%", style_table_cell),
+            Paragraph(
+                f"ROE: {bfsi_m.get('roe_pct', 'N/A')}% vs Ke: {bfsi_m.get('ke_pct', 'N/A')}% &bull; Spread: {bfsi_m.get('roe_ke_spread_pp', 'N/A')} pp"
+                if use_bfsi_risk
+                else f"OPM Std Dev: {p2.get('opm_std_dev', 'N/A')}% &bull; Latest Revenue Growth: {p2.get('latest_revenue_growth_pct', 'N/A')}%",
+                style_table_cell
+            ),
         ],
         [
-            Paragraph("<b>3. Valuation Stretch</b>", style_table_cell_bold),
+            Paragraph("<b>3. P/B Valuation Multiple</b>" if use_bfsi_risk else "<b>3. Valuation Stretch</b>", style_table_cell_bold),
             Paragraph(f"{p3.get('pillar_score', 'N/A')}/100", style_table_cell),
             Paragraph(f"<b>{p3.get('risk_level', 'N/A')}</b>", style_table_cell),
-            Paragraph(f"P/E Stretch: {format_multiple_text(p3.get('pe_stretch_multiple'), 'x')} historical avg &bull; DCF Downside: {p3.get('dcf_downside_pct', 'N/A')}%", style_table_cell),
+            Paragraph(
+                f"P/B: {format_multiple_text(bfsi_m.get('price_to_book'), 'x')} vs Justified {format_multiple_text(bfsi_m.get('justified_pb'), 'x')} &bull; Downside: {p3.get('dcf_downside_pct', 'N/A')}%"
+                if use_bfsi_risk
+                else f"P/E Stretch: {format_multiple_text(p3.get('pe_stretch_multiple'), 'x')} historical avg &bull; DCF Downside: {p3.get('dcf_downside_pct', 'N/A')}%",
+                style_table_cell
+            ),
         ],
         [
-            Paragraph("<b>4. Earnings Quality</b>", style_table_cell_bold),
+            Paragraph("<b>4. Earnings Stability</b>" if use_bfsi_risk else "<b>4. Earnings Quality</b>", style_table_cell_bold),
             Paragraph(f"{p4.get('pillar_score', 'N/A')}/100", style_table_cell),
             Paragraph(f"<b>{p4.get('risk_level', 'N/A')}</b>", style_table_cell),
-            Paragraph(f"FCF / Net Income: {format_multiple_text(p4.get('fcf_to_net_income'), 'x')} ({'Conversion Warning' if p4.get('is_conversion_warning') else 'Healthy Cash Conversion'})", style_table_cell),
+            Paragraph(
+                f"Net Income Variability (CV): {bfsi_m.get('earnings_cv_pct', 'N/A')}% &bull; Loss Periods: {bfsi_m.get('loss_years', 0)}"
+                if use_bfsi_risk
+                else f"FCF / Net Income: {format_multiple_text(p4.get('fcf_to_net_income'), 'x')} ({'Conversion Warning' if p4.get('is_conversion_warning') else 'Healthy Cash Conversion'})",
+                style_table_cell
+            ),
         ],
     ]
     t_risk = Table(risk_table_data, colWidths=[130, 60, 70, 280])
@@ -1073,10 +1242,8 @@ def generate_pdf_report(
     # 7. Compliance Disclaimer & Attribution
     # =========================================================
     disclaimer_text = (
-        "<b>LEGAL & COMPLIANCE DISCLAIMER:</b> This research report is automatically generated by FinSight AI's "
-        "institutional financial intelligence platform. All financial statements, valuation metrics, and ratios are grounded "
-        "in Neon PostgreSQL canonical stores and official exchange filings. Valuations are model-derived projections and should "
-        "not be construed as personal investment advice or solicitations. FinSight AI assumes no liability for trading decisions."
+        f"<b>SEBI &amp; INSTITUTIONAL COMPLIANCE DISCLAIMER:</b> {DISCLAIMER_TEXT} "
+        "All historical financial statements and valuation model outputs are derived from verified exchange filings and Neon PostgreSQL canonical stores."
     )
     story.append(Paragraph(disclaimer_text, ParagraphStyle("Disclaimer", parent=style_body, fontSize=6.5, leading=8.5, textColor=colors.HexColor("#64748B"))))
 

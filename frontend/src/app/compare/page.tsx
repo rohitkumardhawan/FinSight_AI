@@ -6,13 +6,14 @@ import { Sidebar } from '@/components/Sidebar';
 import { Header } from '@/components/Header';
 import { CompanyCompareView } from '@/components/CompanyCompareView';
 import { CsvImportModal } from '@/components/CsvImportModal';
+import { ComplianceFooter } from '@/components/ComplianceFooter';
 
 function ComparePageContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
 
   const paramA = searchParams?.get('a') || 'ASIANPAINT.NS';
-  const paramB = searchParams?.get('b') || 'BERGEPAINT.NS';
+  const paramB = searchParams?.get('b') || undefined;
 
   const [activeSection, setActiveSection] = useState<string>('compare');
   const [currentTicker, setCurrentTicker] = useState<string>(paramA);
@@ -21,7 +22,9 @@ function ComparePageContent() {
 
   useEffect(() => {
     if (typeof document !== 'undefined') {
-      document.title = `Compare: ${paramA} vs ${paramB} | FinSight AI`;
+      document.title = paramB
+        ? `Compare: ${paramA} vs ${paramB} | FinSight AI`
+        : `Compare: ${paramA} | FinSight AI`;
     }
   }, [paramA, paramB]);
 
@@ -70,6 +73,7 @@ function ComparePageContent() {
             onSelectTicker={handleSelectTicker}
           />
         </main>
+        <ComplianceFooter compact />
       </div>
 
       {/* CSV Import Modal */}

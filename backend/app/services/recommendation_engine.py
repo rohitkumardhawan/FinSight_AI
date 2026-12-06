@@ -28,8 +28,9 @@ from app.services.risk_engine import calculate_risk_intelligence
 logger = logging.getLogger(__name__)
 
 DISCLAIMER_TEXT = (
-    "Quantitative model rating generated from historical financials and valuation formulas "
-    "for educational and research purposes only. Not SEBI-registered investment advice."
+    "FinSight AI is a quantitative research software platform for informational and analytical workflows only. "
+    "It is not a SEBI-registered Research Analyst (RA) or Investment Adviser (IA), and nothing herein "
+    "constitutes investment advice or a solicitation to buy or sell securities."
 )
 
 # Bounded in-memory TTL cache (15 minutes)
@@ -106,6 +107,15 @@ def _rating_from_score(score: float) -> Tuple[str, str]:
     if score >= 30.0:
         return "SELL", "orange"
     return "STRONG SELL", "red"
+
+
+def to_quantitative_signal(score: float) -> Tuple[str, str]:
+    """Maps 0-100 composite quantitative score to SEBI-compliant non-advisory stance."""
+    if score >= 70.0:
+        return "Constructive", "emerald"
+    if score >= 45.0:
+        return "Neutral", "amber"
+    return "Cautious", "rose"
 
 
 def calculate_recommendation(
@@ -471,6 +481,7 @@ def calculate_recommendation(
         1,
     )
     rating, rating_color = _rating_from_score(composite_score)
+    quant_signal, signal_color = to_quantitative_signal(composite_score)
 
     # =========================================================
     # Data-Cited Bull Case (Pros) & Bear Case (Cons)
@@ -666,6 +677,8 @@ def calculate_recommendation(
         "verdict": rating,
         "rating": rating,
         "rating_color": rating_color,
+        "quantitative_signal": quant_signal,
+        "signal_color": signal_color,
         "score": composite_score,
         "composite_score": composite_score,
         "current_price": current_price,

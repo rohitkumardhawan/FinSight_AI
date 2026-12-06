@@ -14,6 +14,9 @@ from app.db.session import get_db
 from app.models.company import Company
 from app.models.dataset import FinancialPeriod
 from app.services.dcf_engine import calculate_dcf, DCFRequest
+from app.services.risk_engine import calculate_risk_intelligence
+from app.services.report_generator import get_report_preview_data
+from app.services.recommendation_engine import to_quantitative_signal
 from app.api.endpoints.companies import invalidate_company_caches
 
 
@@ -423,4 +426,79 @@ def test_non_bfsi_10y_2stage_fade_and_net_debt_bridge():
     # Net Debt = 3929 - (673 + 7929) = -4673 Cr (no lease double-count)
     assert abs(dcf.net_debt - (-4673 * 1e7)) < 1e6
     assert 1450.0 <= dcf.intrinsic_value <= 1900.0
+
+
+def test_b2b_bfsi_risk_report_sync_and_sebi_signal():
+    """B2B P0: BFSI Risk excludes industrial metrics, Report syncs to live DCF (ignoring stale scenarios_meta), and SEBI signal maps cleanly."""
+    assert to_quantitative_signal(75.0)[0] == "Constructive"
+    assert to_quantitative_signal(55.0)[0] == "Neutral"
+    assert to_quantitative_signal(32.0)[0] == "Cautious"
+
+    co = Company(
+        id=3004,
+        symbol="YESBANK.NS",
+        ticker="YESBANK.NS",
+        company_name="Yes Bank Limited",
+        currency="INR",
+        sector="Financial Services",
+        industry="Banks - Regional",
+        metadata_json={
+            "quote": {
+                "current_price": 20.5,
+                "market_cap": 64300 * 1e7,
+                "beta": 1.12,
+                "priceToBook": 1.38,
+                "sharesOutstanding": 31350000000.0,
+            },
+            "scenarios": {
+                "base_case_price": 23.19,  # Stale cached scenario that Report Preview MUST ignore
+                "worst_case_price": 18.0,
+                "best_case_price": 28.0,
+            },
+        },
+    )
+    periods = [
+        FinancialPeriod(
+            company_id=3004,
+            fiscal_year=2024,
+            fiscal_period="FY2024",
+            statement_type="annual_combined",
+            metrics_json={"revenue": 32700 * 1e7, "net_income": 1285 * 1e7, "total_equity": 42145 * 1e7, "common_stock_equity": 42145 * 1e7},
+        ),
+        FinancialPeriod(
+            company_id=3004,
+            fiscal_year=2025,
+            fiscal_period="FY2025",
+            statement_type="annual_combined",
+            metrics_json={"revenue": 35600 * 1e7, "net_income": 2440 * 1e7, "total_equity": 46500 * 1e7, "common_stock_equity": 46500 * 1e7},
+        ),
+    ]
+
+    risk = calculate_risk_intelligence(co, periods, skip_ai=True)
+    assert risk.is_bfsi is True
+    assert 0.0 <= risk.overall_score <= 100.0
+    p1 = risk.pillars["leverage_liquidity"]
+    p2 = risk.pillars["profitability_stability"]
+    p4 = risk.pillars["earnings_quality"]
+    assert p1["interest_coverage"] is None
+    assert p1["current_ratio"] is None
+    assert p2["latest_opm_change_pp"] is None
+    assert p4["fcf_to_net_income"] is None
+    assert risk.bfsi_metrics is not None
+    assert risk.bfsi_metrics["roe_ke_spread_pp"] is not None
+    assert risk.bfsi_metrics["price_to_book"] is not None
+    for wp in risk.watchpoints:
+        assert "OPM" not in wp.description and "Interest Coverage" not in wp.description
+
+    dcf = calculate_dcf(co, periods, None)
+    preview = get_report_preview_data(co, periods, db=None)
+    assert preview["dcf_intrinsic_value"] == dcf.intrinsic_value
+    assert preview["scenarios"]["base_case_price"] == round(float(dcf.intrinsic_value), 2)
+    assert preview["scenarios"]["base_case_price"] != 23.19
+    assert preview["dcf_summary"]["is_bfsi"] is True
+    assert preview["dcf_summary"]["turnaround_mode"] is True
+    assert preview["quantitative_signal"] in ("Constructive", "Neutral", "Cautious")
+    assert "SEBI" in preview["disclaimer"]
+    assert preview["fundamentals_through"] == "FY2025"
+    assert "IST" in preview["price_as_of"]
 

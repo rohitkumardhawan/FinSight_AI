@@ -527,7 +527,7 @@ export const Header: React.FC<HeaderProps> = ({
           {/* Compare Equities Button */}
           <button
             onClick={() => {
-              router.push(`/compare?a=${encodeURIComponent(currentTicker)}&b=BERGEPAINT.NS`);
+              router.push(`/compare?a=${encodeURIComponent(currentTicker)}`);
             }}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] text-slate-300 hover:text-white border border-white/[0.08] text-xs font-medium transition-all shadow-sm"
             title="Side-by-side equity comparison"

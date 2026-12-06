@@ -83,6 +83,18 @@ interface RiskData {
   currency: string;
   overall_score: number;
   risk_level: string;
+  is_bfsi?: boolean;
+  bfsi_metrics?: {
+    roe_pct?: number | null;
+    ke_pct?: number | null;
+    roe_ke_spread_pp?: number | null;
+    common_equity_growth_pct?: number | null;
+    price_to_book?: number | null;
+    justified_pb?: number | null;
+    earnings_cv_pct?: number | null;
+    loss_years?: number;
+    turnaround_mode?: boolean;
+  } | null;
   pillars: {
     leverage_liquidity: LeverageLiquidityPillar;
     profitability_stability: ProfitabilityStabilityPillar;
@@ -258,6 +270,11 @@ export const RiskIntelligenceView: React.FC<RiskIntelligenceViewProps> = ({
               <span className="px-2 py-0.5 rounded text-[11px] font-medium bg-navy-800 text-slate-400 border border-navy-700">
                 {normalizeExchange('', data.symbol)}
               </span>
+              {data.is_bfsi && (
+                <span className="px-2 py-0.5 rounded text-[11px] font-semibold bg-sky-500/10 text-sky-300 border border-sky-500/20">
+                  BFSI Normalized Risk Model
+                </span>
+              )}
             </div>
             <p className="text-xs text-slate-400 mt-0.5">
               Multi-Pillar Institutional Risk Intelligence & Grounded Watchpoints
@@ -311,22 +328,30 @@ export const RiskIntelligenceView: React.FC<RiskIntelligenceViewProps> = ({
           {/* Quick Pillar Scores Overview */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-x-5 gap-y-3 md:border-l md:border-navy-800 md:pl-6 md:shrink-0">
             <div className="min-w-[82px]">
-              <span className="text-[10px] uppercase font-semibold text-slate-400 block">Leverage</span>
+              <span className="text-[10px] uppercase font-semibold text-slate-400 block">
+                {data.is_bfsi ? 'Equity Growth' : 'Leverage'}
+              </span>
               <div className="text-sm font-bold text-slate-200 mt-0.5 whitespace-nowrap tabular-nums">{p1.pillar_score}/100</div>
               <span className={`text-[10px] font-medium block ${getTierColor(p1.risk_level).text}`}>{p1.risk_level}</span>
             </div>
             <div className="min-w-[82px]">
-              <span className="text-[10px] uppercase font-semibold text-slate-400 block">Stability</span>
+              <span className="text-[10px] uppercase font-semibold text-slate-400 block">
+                {data.is_bfsi ? 'ROE vs. Ke' : 'Stability'}
+              </span>
               <div className="text-sm font-bold text-slate-200 mt-0.5 whitespace-nowrap tabular-nums">{p2.pillar_score}/100</div>
               <span className={`text-[10px] font-medium block ${getTierColor(p2.risk_level).text}`}>{p2.risk_level}</span>
             </div>
             <div className="min-w-[82px]">
-              <span className="text-[10px] uppercase font-semibold text-slate-400 block">Valuation</span>
+              <span className="text-[10px] uppercase font-semibold text-slate-400 block">
+                {data.is_bfsi ? 'P/B Multiple' : 'Valuation'}
+              </span>
               <div className="text-sm font-bold text-slate-200 mt-0.5 whitespace-nowrap tabular-nums">{p3.pillar_score}/100</div>
               <span className={`text-[10px] font-medium block ${getTierColor(p3.risk_level).text}`}>{p3.risk_level}</span>
             </div>
             <div className="min-w-[82px]">
-              <span className="text-[10px] uppercase font-semibold text-slate-400 block">Quality</span>
+              <span className="text-[10px] uppercase font-semibold text-slate-400 block">
+                {data.is_bfsi ? 'Earnings' : 'Quality'}
+              </span>
               <div className="text-sm font-bold text-slate-200 mt-0.5 whitespace-nowrap tabular-nums">{p4.pillar_score}/100</div>
               <span className={`text-[10px] font-medium block ${getTierColor(p4.risk_level).text}`}>{p4.risk_level}</span>
             </div>
@@ -335,14 +360,18 @@ export const RiskIntelligenceView: React.FC<RiskIntelligenceViewProps> = ({
       </div>
 
       {/* 3. Four Color-Coded Risk Pillar Cards */}
+      {(() => {
+        const isBfsi = Boolean(data.is_bfsi && data.bfsi_metrics);
+        const bm = data.bfsi_metrics || {};
+        return (
       <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-        {/* Pillar 1: Leverage & Liquidity */}
+        {/* Pillar 1: Leverage & Liquidity (or BFSI Common Equity Growth) */}
         <div className="bg-navy-900 border border-navy-800 rounded-xl p-5 shadow-sm space-y-4">
           <div className="flex items-center justify-between pb-3 border-b border-navy-800">
             <div className="flex items-center gap-2">
               <Scale className="h-4 w-4 text-cyan-400" />
               <h3 className="text-xs font-bold text-white uppercase tracking-wider">
-                1. Leverage & Liquidity
+                {isBfsi ? '1. Common Equity Growth & Capital' : '1. Leverage & Liquidity'}
               </h3>
             </div>
             <span className={`px-2 py-0.5 rounded text-[11px] font-bold border ${getTierColor(p1.risk_level).badge}`}>
@@ -350,39 +379,56 @@ export const RiskIntelligenceView: React.FC<RiskIntelligenceViewProps> = ({
             </span>
           </div>
 
-          <div className="grid grid-cols-3 gap-3">
-            <div className="p-2.5 rounded-lg bg-navy-850 border border-navy-800">
-              <span className="text-[10px] uppercase font-medium text-slate-400">Debt to Equity</span>
-              <div className="text-base font-bold text-slate-100 mt-0.5">
-                {p1.debt_to_equity !== null ? `${p1.debt_to_equity.toFixed(2)}x` : '—'}
+          {isBfsi ? (
+            <div className="grid grid-cols-2 gap-3">
+              <div className="p-2.5 rounded-lg bg-navy-850 border border-navy-800">
+                <span className="text-[10px] uppercase font-medium text-slate-400">Common Equity Growth</span>
+                <div className="text-base font-bold text-slate-100 mt-0.5 tabular-nums">
+                  {bm.common_equity_growth_pct != null ? `${bm.common_equity_growth_pct > 0 ? '+' : ''}${bm.common_equity_growth_pct.toFixed(1)}%` : '—'}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-lg bg-navy-850 border border-navy-800">
+                <span className="text-[10px] uppercase font-medium text-slate-400">Balance Sheet Basis</span>
+                <div className="text-xs font-bold text-sky-300 mt-1">
+                  BFSI Capital Accretion
+                </div>
               </div>
             </div>
-            <div className="p-2.5 rounded-lg bg-navy-850 border border-navy-800">
-              <span className="text-[10px] uppercase font-medium text-slate-400">Interest Coverage</span>
-              <div className="text-base font-bold text-slate-100 mt-0.5">
-                {p1.interest_coverage !== null ? `${p1.interest_coverage.toFixed(1)}x` : '—'}
+          ) : (
+            <div className="grid grid-cols-3 gap-3">
+              <div className="p-2.5 rounded-lg bg-navy-850 border border-navy-800">
+                <span className="text-[10px] uppercase font-medium text-slate-400">Debt to Equity</span>
+                <div className="text-base font-bold text-slate-100 mt-0.5">
+                  {p1.debt_to_equity !== null ? `${p1.debt_to_equity.toFixed(2)}x` : '—'}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-lg bg-navy-850 border border-navy-800">
+                <span className="text-[10px] uppercase font-medium text-slate-400">Interest Coverage</span>
+                <div className="text-base font-bold text-slate-100 mt-0.5">
+                  {p1.interest_coverage !== null ? `${p1.interest_coverage.toFixed(1)}x` : '—'}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-lg bg-navy-850 border border-navy-800">
+                <span className="text-[10px] uppercase font-medium text-slate-400">Current Ratio</span>
+                <div className="text-base font-bold text-slate-100 mt-0.5">
+                  {p1.current_ratio !== null ? `${p1.current_ratio.toFixed(2)}x` : '—'}
+                </div>
               </div>
             </div>
-            <div className="p-2.5 rounded-lg bg-navy-850 border border-navy-800">
-              <span className="text-[10px] uppercase font-medium text-slate-400">Current Ratio</span>
-              <div className="text-base font-bold text-slate-100 mt-0.5">
-                {p1.current_ratio !== null ? `${p1.current_ratio.toFixed(2)}x` : '—'}
-              </div>
-            </div>
-          </div>
+          )}
 
           <p className="text-xs text-slate-300 leading-relaxed bg-navy-950/40 p-3 rounded-lg border border-navy-850">
             {p1.assessment}
           </p>
         </div>
 
-        {/* Pillar 2: Profitability & Margin Stability */}
+        {/* Pillar 2: Profitability & Margin Stability (or BFSI ROE vs. Ke Spread) */}
         <div className="bg-navy-900 border border-navy-800 rounded-xl p-5 shadow-sm space-y-4">
           <div className="flex items-center justify-between pb-3 border-b border-navy-800">
             <div className="flex items-center gap-2">
               <Activity className="h-4 w-4 text-emerald-400" />
               <h3 className="text-xs font-bold text-white uppercase tracking-wider">
-                2. Profitability & Margin Stability
+                {isBfsi ? '2. ROE vs. Ke Spread' : '2. Profitability & Margin Stability'}
               </h3>
             </div>
             <span className={`px-2 py-0.5 rounded text-[11px] font-bold border ${getTierColor(p2.risk_level).badge}`}>
@@ -390,40 +436,63 @@ export const RiskIntelligenceView: React.FC<RiskIntelligenceViewProps> = ({
             </span>
           </div>
 
-          <div className="grid grid-cols-3 gap-3">
-            <div className="p-2.5 rounded-lg bg-navy-850 border border-navy-800">
-              <span className="text-[10px] uppercase font-medium text-slate-400">OPM Std Dev</span>
-              <div className="text-base font-bold text-slate-100 mt-0.5">
-                {p2.opm_std_dev.toFixed(2)}%
+          {isBfsi ? (
+            <div className="grid grid-cols-3 gap-3">
+              <div className="p-2.5 rounded-lg bg-navy-850 border border-navy-800">
+                <span className="text-[10px] uppercase font-medium text-slate-400">Trailing ROE</span>
+                <div className="text-base font-bold text-slate-100 mt-0.5 tabular-nums">
+                  {bm.roe_pct != null ? `${bm.roe_pct.toFixed(1)}%` : '—'}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-lg bg-navy-850 border border-navy-800">
+                <span className="text-[10px] uppercase font-medium text-slate-400">Cost of Equity (Ke)</span>
+                <div className="text-base font-bold text-slate-100 mt-0.5 tabular-nums">
+                  {bm.ke_pct != null ? `${bm.ke_pct.toFixed(1)}%` : '—'}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-lg bg-navy-850 border border-navy-800">
+                <span className="text-[10px] uppercase font-medium text-slate-400">ROE - Ke Spread</span>
+                <div className={`text-base font-bold mt-0.5 tabular-nums ${(bm.roe_ke_spread_pp ?? 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                  {bm.roe_ke_spread_pp != null ? `${bm.roe_ke_spread_pp > 0 ? '+' : ''}${bm.roe_ke_spread_pp.toFixed(1)} pp` : '—'}
+                </div>
               </div>
             </div>
-            <div className="p-2.5 rounded-lg bg-navy-850 border border-navy-800">
-              <span className="text-[10px] uppercase font-medium text-slate-400">YoY Sales Growth</span>
-              <div className="text-base font-bold text-slate-100 mt-0.5 flex items-center gap-1">
-                {p2.latest_revenue_growth_pct !== null ? `${p2.latest_revenue_growth_pct > 0 ? '+' : ''}${p2.latest_revenue_growth_pct.toFixed(1)}%` : '—'}
-                {p2.revenue_contracting && <AlertTriangle className="h-3.5 w-3.5 text-rose-400" />}
+          ) : (
+            <div className="grid grid-cols-3 gap-3">
+              <div className="p-2.5 rounded-lg bg-navy-850 border border-navy-800">
+                <span className="text-[10px] uppercase font-medium text-slate-400">OPM Std Dev</span>
+                <div className="text-base font-bold text-slate-100 mt-0.5">
+                  {p2.opm_std_dev.toFixed(2)}%
+                </div>
+              </div>
+              <div className="p-2.5 rounded-lg bg-navy-850 border border-navy-800">
+                <span className="text-[10px] uppercase font-medium text-slate-400">YoY Sales Growth</span>
+                <div className="text-base font-bold text-slate-100 mt-0.5 flex items-center gap-1">
+                  {p2.latest_revenue_growth_pct !== null ? `${p2.latest_revenue_growth_pct > 0 ? '+' : ''}${p2.latest_revenue_growth_pct.toFixed(1)}%` : '—'}
+                  {p2.revenue_contracting && <AlertTriangle className="h-3.5 w-3.5 text-rose-400" />}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-lg bg-navy-850 border border-navy-800">
+                <span className="text-[10px] uppercase font-medium text-slate-400">OPM Delta</span>
+                <div className="text-base font-bold text-slate-100 mt-0.5">
+                  {p2.latest_opm_change_pp !== null ? `${p2.latest_opm_change_pp > 0 ? '+' : ''}${p2.latest_opm_change_pp.toFixed(2)} pp` : '—'}
+                </div>
               </div>
             </div>
-            <div className="p-2.5 rounded-lg bg-navy-850 border border-navy-800">
-              <span className="text-[10px] uppercase font-medium text-slate-400">OPM Delta</span>
-              <div className="text-base font-bold text-slate-100 mt-0.5">
-                {p2.latest_opm_change_pp !== null ? `${p2.latest_opm_change_pp > 0 ? '+' : ''}${p2.latest_opm_change_pp.toFixed(2)} pp` : '—'}
-              </div>
-            </div>
-          </div>
+          )}
 
           <p className="text-xs text-slate-300 leading-relaxed bg-navy-950/40 p-3 rounded-lg border border-navy-850">
             {p2.assessment}
           </p>
         </div>
 
-        {/* Pillar 3: Valuation Stretch */}
+        {/* Pillar 3: Valuation Stretch (or BFSI P/B Valuation Multiple) */}
         <div className="bg-navy-900 border border-navy-800 rounded-xl p-5 shadow-sm space-y-4">
           <div className="flex items-center justify-between pb-3 border-b border-navy-800">
             <div className="flex items-center gap-2">
               <PieChart className="h-4 w-4 text-purple-400" />
               <h3 className="text-xs font-bold text-white uppercase tracking-wider">
-                3. Valuation Stretch
+                {isBfsi ? '3. P/B Valuation Multiple' : '3. Valuation Stretch'}
               </h3>
             </div>
             <span className={`px-2 py-0.5 rounded text-[11px] font-bold border ${getTierColor(p3.risk_level).badge}`}>
@@ -431,39 +500,62 @@ export const RiskIntelligenceView: React.FC<RiskIntelligenceViewProps> = ({
             </span>
           </div>
 
-          <div className="grid grid-cols-3 gap-3">
-            <div className="p-2.5 rounded-lg bg-navy-850 border border-navy-800">
-              <span className="text-[10px] uppercase font-medium text-slate-400">Trailing P/E</span>
-              <div className="text-base font-bold text-slate-100 mt-0.5">
-                {p3.current_pe !== null ? `${p3.current_pe.toFixed(2)}x` : '—'}
+          {isBfsi ? (
+            <div className="grid grid-cols-3 gap-3">
+              <div className="p-2.5 rounded-lg bg-navy-850 border border-navy-800">
+                <span className="text-[10px] uppercase font-medium text-slate-400">Price / Book</span>
+                <div className="text-base font-bold text-slate-100 mt-0.5 tabular-nums">
+                  {bm.price_to_book != null ? `${bm.price_to_book.toFixed(2)}x` : '—'}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-lg bg-navy-850 border border-navy-800">
+                <span className="text-[10px] uppercase font-medium text-slate-400">Justified P/B</span>
+                <div className="text-base font-bold text-slate-100 mt-0.5 tabular-nums">
+                  {bm.justified_pb != null ? `${bm.justified_pb.toFixed(2)}x` : '—'}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-lg bg-navy-850 border border-navy-800">
+                <span className="text-[10px] uppercase font-medium text-slate-400">Model Downside</span>
+                <div className="text-base font-bold text-slate-100 mt-0.5 tabular-nums">
+                  {p3.dcf_downside_pct > 0 ? `-${p3.dcf_downside_pct.toFixed(1)}%` : '0.0%'}
+                </div>
               </div>
             </div>
-            <div className="p-2.5 rounded-lg bg-navy-850 border border-navy-800">
-              <span className="text-[10px] uppercase font-medium text-slate-400">Historical Avg P/E</span>
-              <div className="text-base font-bold text-slate-100 mt-0.5">
-                {p3.historical_avg_pe !== null ? `${p3.historical_avg_pe.toFixed(2)}x` : '—'}
+          ) : (
+            <div className="grid grid-cols-3 gap-3">
+              <div className="p-2.5 rounded-lg bg-navy-850 border border-navy-800">
+                <span className="text-[10px] uppercase font-medium text-slate-400">Trailing P/E</span>
+                <div className="text-base font-bold text-slate-100 mt-0.5">
+                  {p3.current_pe !== null ? `${p3.current_pe.toFixed(2)}x` : '—'}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-lg bg-navy-850 border border-navy-800">
+                <span className="text-[10px] uppercase font-medium text-slate-400">Historical Avg P/E</span>
+                <div className="text-base font-bold text-slate-100 mt-0.5">
+                  {p3.historical_avg_pe !== null ? `${p3.historical_avg_pe.toFixed(2)}x` : '—'}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-lg bg-navy-850 border border-navy-800">
+                <span className="text-[10px] uppercase font-medium text-slate-400">DCF Downside</span>
+                <div className="text-base font-bold text-slate-100 mt-0.5">
+                  {p3.dcf_downside_pct > 0 ? `-${p3.dcf_downside_pct.toFixed(1)}%` : '0.0%'}
+                </div>
               </div>
             </div>
-            <div className="p-2.5 rounded-lg bg-navy-850 border border-navy-800">
-              <span className="text-[10px] uppercase font-medium text-slate-400">DCF Downside</span>
-              <div className="text-base font-bold text-slate-100 mt-0.5">
-                {p3.dcf_downside_pct > 0 ? `-${p3.dcf_downside_pct.toFixed(1)}%` : '0.0%'}
-              </div>
-            </div>
-          </div>
+          )}
 
           <p className="text-xs text-slate-300 leading-relaxed bg-navy-950/40 p-3 rounded-lg border border-navy-850">
             {p3.assessment}
           </p>
         </div>
 
-        {/* Pillar 4: Earnings Quality */}
+        {/* Pillar 4: Earnings Quality (or BFSI Earnings Stability) */}
         <div className="bg-navy-900 border border-navy-800 rounded-xl p-5 shadow-sm space-y-4">
           <div className="flex items-center justify-between pb-3 border-b border-navy-800">
             <div className="flex items-center gap-2">
               <ShieldCheck className="h-4 w-4 text-gold-accent" />
               <h3 className="text-xs font-bold text-white uppercase tracking-wider">
-                4. Earnings Quality & Cash Conversion
+                {isBfsi ? '4. Earnings Stability & Consistency' : '4. Earnings Quality & Cash Conversion'}
               </h3>
             </div>
             <span className={`px-2 py-0.5 rounded text-[11px] font-bold border ${getTierColor(p4.risk_level).badge}`}>
@@ -471,34 +563,61 @@ export const RiskIntelligenceView: React.FC<RiskIntelligenceViewProps> = ({
             </span>
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
-            <div className="p-2.5 rounded-lg bg-navy-850 border border-navy-800">
-              <span className="text-[10px] uppercase font-medium text-slate-400">FCF / Net Income</span>
-              <div className="text-base font-bold text-slate-100 mt-0.5">
-                {p4.fcf_to_net_income !== null ? `${p4.fcf_to_net_income.toFixed(2)}x` : '—'}
+          {isBfsi ? (
+            <div className="grid grid-cols-2 gap-3">
+              <div className="p-2.5 rounded-lg bg-navy-850 border border-navy-800">
+                <span className="text-[10px] uppercase font-medium text-slate-400">Earnings Variability (CV)</span>
+                <div className="text-base font-bold text-slate-100 mt-0.5 tabular-nums">
+                  {bm.earnings_cv_pct != null ? `${bm.earnings_cv_pct.toFixed(1)}%` : '—'}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-lg bg-navy-850 border border-navy-800">
+                <span className="text-[10px] uppercase font-medium text-slate-400">Stability Status</span>
+                <div className="text-xs font-bold mt-1">
+                  {(bm.loss_years ?? 0) > 0 ? (
+                    <span className="text-rose-400 flex items-center gap-1">
+                      <AlertCircle className="h-3.5 w-3.5" /> {bm.loss_years} Loss Period(s)
+                    </span>
+                  ) : (
+                    <span className="text-emerald-400 flex items-center gap-1">
+                      <CheckCircle2 className="h-3.5 w-3.5" /> Consistent Profitability
+                    </span>
+                  )}
+                </div>
               </div>
             </div>
-            <div className="p-2.5 rounded-lg bg-navy-850 border border-navy-800">
-              <span className="text-[10px] uppercase font-medium text-slate-400">Conversion Status</span>
-              <div className="text-xs font-bold mt-1">
-                {p4.is_conversion_warning ? (
-                  <span className="text-rose-400 flex items-center gap-1">
-                    <AlertCircle className="h-3.5 w-3.5" /> Under 0.70 Drag
-                  </span>
-                ) : (
-                  <span className="text-emerald-400 flex items-center gap-1">
-                    <CheckCircle2 className="h-3.5 w-3.5" /> Healthy (&gt;0.70)
-                  </span>
-                )}
+          ) : (
+            <div className="grid grid-cols-2 gap-3">
+              <div className="p-2.5 rounded-lg bg-navy-850 border border-navy-800">
+                <span className="text-[10px] uppercase font-medium text-slate-400">FCF / Net Income</span>
+                <div className="text-base font-bold text-slate-100 mt-0.5">
+                  {p4.fcf_to_net_income !== null ? `${p4.fcf_to_net_income.toFixed(2)}x` : '—'}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-lg bg-navy-850 border border-navy-800">
+                <span className="text-[10px] uppercase font-medium text-slate-400">Conversion Status</span>
+                <div className="text-xs font-bold mt-1">
+                  {p4.is_conversion_warning ? (
+                    <span className="text-rose-400 flex items-center gap-1">
+                      <AlertCircle className="h-3.5 w-3.5" /> Under 0.70 Drag
+                    </span>
+                  ) : (
+                    <span className="text-emerald-400 flex items-center gap-1">
+                      <CheckCircle2 className="h-3.5 w-3.5" /> Healthy (&gt;0.70)
+                    </span>
+                  )}
+                </div>
               </div>
             </div>
-          </div>
+          )}
 
           <p className="text-xs text-slate-300 leading-relaxed bg-navy-950/40 p-3 rounded-lg border border-navy-850">
             {p4.assessment}
           </p>
         </div>
       </div>
+        );
+      })()}
 
       {/* 4. Grounded AI Risk Watchpoints Card */}
       <div className="bg-navy-900 border border-navy-800 rounded-xl p-5 shadow-sm space-y-4">

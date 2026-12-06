@@ -14,6 +14,7 @@ import { CompanyCompareView } from '@/components/CompanyCompareView';
 import { VerdictOwnershipView } from '@/components/VerdictOwnershipView';
 import { ModulePlaceholder } from '@/components/ModulePlaceholder';
 import { CsvImportModal } from '@/components/CsvImportModal';
+import { ComplianceFooter } from '@/components/ComplianceFooter';
 
 function CompanyDetailContent() {
   const params = useParams();
@@ -95,7 +96,7 @@ function CompanyDetailContent() {
           ) : activeSection === 'compare' ? (
             <CompanyCompareView
               initialA={searchParams?.get('a') || symbol}
-              initialB={searchParams?.get('b') || (symbol === 'ASIANPAINT.NS' ? 'BERGEPAINT.NS' : (symbol === 'TCS.NS' ? 'INFY.NS' : (symbol === 'INFY.NS' ? 'TCS.NS' : 'BERGEPAINT.NS')))}
+              initialB={searchParams?.get('b') || undefined}
               onSelectTicker={handleSelectTicker}
             />
           ) : activeSection === 'financial-statements' || activeSection === 'financials' || activeSection === 'statements' ? (
@@ -131,6 +132,7 @@ function CompanyDetailContent() {
             />
           )}
         </main>
+        <ComplianceFooter compact />
       </div>
 
       {/* CSV Import Modal */}

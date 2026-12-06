@@ -852,9 +852,9 @@ def _compute_bank_excess_return_dcf(
     turnaround_note: Optional[str] = None
     if is_turnaround:
         turnaround_note = (
-            f"Turnaround recovery fade: ROE recovers linearly from {roe_start * 100:.2f}% to "
-            f"{base_term_roe * 100:.2f}% over {projection_years}Y with zero terminal excess return "
-            f"(ROE_term <= Ke={wacc * 100:.2f}%)."
+            f"Turnaround recovery fade: ROE recovers linearly from {roe_start * 100:.1f}% to "
+            f"{base_term_roe * 100:.1f}% over {projection_years}Y with zero terminal excess return "
+            f"(ROE_term <= Ke={wacc * 100:.1f}%)."
         )
 
     def _eval_bank(

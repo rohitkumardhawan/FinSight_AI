@@ -50,6 +50,8 @@ export const FinancialStatementsView: React.FC<FinancialStatementsViewProps> = (
     currency: string;
     exchange: string;
     data_source?: string;
+    sector?: string;
+    industry?: string;
   }>({
     symbol: ticker || 'ASIANPAINT.NS',
     company_name: ticker || 'ASIANPAINT.NS',
@@ -89,6 +91,8 @@ export const FinancialStatementsView: React.FC<FinancialStatementsViewProps> = (
         currency: data.currency || (sym.endsWith('.NS') ? 'INR' : 'USD'),
         exchange: normalizeExchange(data.exchange, sym),
         data_source: data.data_source || 'yfinance',
+        sector: data.sector || data.quote?.sector || '',
+        industry: data.industry || data.quote?.industry || '',
       });
 
       const rawPeriods: any[] = data.periods || [];
@@ -164,6 +168,31 @@ export const FinancialStatementsView: React.FC<FinancialStatementsViewProps> = (
     (s.total_assets !== null && s.total_assets !== undefined) ||
     (s.operating_cash_flow !== null && s.operating_cash_flow !== undefined)
   );
+
+  const isBank = useMemo(() => {
+    const sec = String(companyInfo.sector || '').toLowerCase();
+    const ind = String(companyInfo.industry || '').toLowerCase();
+    const sym = String(companyInfo.symbol || '').toUpperCase();
+    if (/financial|bank|insurance|nbfc|credit|capital markets/.test(sec) || /financial|bank|insurance|nbfc|credit|capital markets/.test(ind)) {
+      return true;
+    }
+    return ['HDFCBANK', 'ICICIBANK', 'SBIN', 'AXISBANK', 'KOTAKBANK', 'INDUSINDBK', 'BANKBARODA', 'PNB', 'IDFCFIRSTB', 'FEDERALBNK', 'AUBANK', 'BANDHANBNK', 'YESBANK', 'RBLBANK', 'CANBK', 'UNIONBANK', 'BAJFINANCE', 'BAJAJFINSV', 'CHOLAFIN', 'SHRIRAMFIN', 'MUTHOOTFIN', 'JIOFIN', 'PFC', 'RECLTD', 'SBILIFE', 'HDFCLIFE', 'ICICIPRULI', 'ICICIGI'].some((p) => sym.startsWith(p));
+  }, [companyInfo]);
+
+  const BFSI_EXCLUDED_ROW_LABELS = new Set<string>([
+    '(-) Cost of Goods Sold (COGS)',
+    '= Gross Profit',
+    'Gross Margin %',
+    '= EBITDA',
+    'EBITDA Margin %',
+    'Operating Margin (OPM %)',
+    'Trade Accounts Receivable',
+    'Inventories',
+    'Other Current Assets',
+    '= Total Current Assets',
+    'Net Working Capital (Current Assets - Current Liab)',
+    'CFO / EBITDA Cash Conversion %',
+  ]);
 
   const filteredPeriods = useMemo(() => {
     const safeSelected = (selectedYears || []).map(extractYear).filter((y: any): y is number => y !== null);
@@ -769,6 +798,10 @@ export const FinancialStatementsView: React.FC<FinancialStatementsViewProps> = (
       highlight = 'default',
     } = config;
 
+    if (isBank && BFSI_EXCLUDED_ROW_LABELS.has(label)) {
+      return null;
+    }
+
     let rowBg = 'hover:bg-white/[0.03]';
     let cellText = 'text-slate-200';
     let stickyBg = 'bg-[#11141B]';
@@ -830,7 +863,7 @@ export const FinancialStatementsView: React.FC<FinancialStatementsViewProps> = (
                 cellDisplay = '—';
               }
             } else {
-              cellDisplay = formatAccountingValue(val, companyInfo.currency, isDeduction);
+              cellDisplay = formatAccountingValue(val, companyInfo.currency, isDeduction, { compact: true });
             }
           }
 
@@ -841,7 +874,7 @@ export const FinancialStatementsView: React.FC<FinancialStatementsViewProps> = (
             : cellText;
 
           return (
-            <td key={idx} className="py-2 px-4 text-right font-mono tabular-nums text-xs">
+            <td key={idx} className="py-2 px-4 text-right font-mono tabular-nums text-xs whitespace-nowrap">
               <div className="flex flex-col items-end gap-0.5">
                 <span className={valueColor}>{cellDisplay}</span>
                 {growth !== null && renderGrowthBadge(growth)}
@@ -1102,6 +1135,10 @@ export const FinancialStatementsView: React.FC<FinancialStatementsViewProps> = (
         />
       ) : (
         <div className="bg-[#11141B] border border-white/[0.07] rounded-xl overflow-hidden shadow-[0_1px_0_0_rgba(255,255,255,0.04)_inset]">
+          <div className="px-4 py-1.5 bg-[#0C0E14] border-b border-white/[0.06] flex items-center justify-between text-[10px] font-mono text-slate-400">
+            <span>{isBank ? 'BFSI Standardized Presentation • Non-applicable manufacturing lines hidden' : 'Standardized Institutional Multi-Period View'}</span>
+            <span className="text-slate-500">Scroll horizontally to view all periods →</span>
+          </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left">
               <thead className="bg-[#0C0E14] text-slate-400 text-[11px] font-mono uppercase tracking-wider border-b border-white/[0.06]">
@@ -1134,7 +1171,7 @@ export const FinancialStatementsView: React.FC<FinancialStatementsViewProps> = (
                 {(activeTab === 'balance' || activeTab === 'all') && (
                   <>
                     {renderSectionBanner('2. Balance Sheet (Assets = Liabilities + Equity)', 'text-cyan-400')}
-                    {renderHairlineDivider('Current Assets')}
+                    {renderHairlineDivider(isBank ? 'Cash & Treasury Reserves' : 'Current Assets')}
                     {balanceSheetRows.slice(0, 5).map((r) => renderRow(r))}
                     {renderHairlineDivider('Non-Current Assets')}
                     {balanceSheetRows.slice(5, 9).map((r) => renderRow(r))}

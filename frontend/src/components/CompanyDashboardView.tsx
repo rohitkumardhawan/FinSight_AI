@@ -33,7 +33,7 @@ import {
 import { ChartRevenue } from '@/components/ChartRevenue';
 import { ChartProfitability } from '@/components/ChartProfitability';
 import { PeriodFilterBar, EmptyPeriodSelectionFallback, ALL_YEARS, extractYear, isAnnualPeriod } from '@/components/PeriodFilterBar';
-import { getRatingBadgeStyles } from '@/components/VerdictOwnershipView';
+import { getRatingBadgeStyles, toQuantitativeSignal } from '@/components/VerdictOwnershipView';
 import { API_BASE } from '@/lib/api';
 import { cachedFetchJson, peekCachedJson, invalidateCompanyCache } from '@/lib/dataCache';
 import {
@@ -57,7 +57,7 @@ interface ChatMessage {
   role: 'user' | 'assistant';
   content: string;
   citations?: CitationItem[];
-  ai_mode?: 'live' | 'fallback';
+  ai_mode?: 'live' | 'fallback' | 'verified_db';
   model?: string;
 }
 
@@ -229,6 +229,7 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
           {
             role: 'assistant',
             content: narrative,
+            ai_mode: 'verified_db',
             citations: [
               {
                 source_ref: `${json.company_name} | Profile Overview`,
@@ -662,6 +663,26 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
     const marketPrice = quote?.current_price;
     const peRatio = quote?.trailing_pe;
     const mCap = quote?.market_cap;
+    const rawTs = quote?.regularMarketTime
+      ? new Date(Number(quote.regularMarketTime) * 1000)
+      : last_synced_at
+      ? new Date(last_synced_at)
+      : null;
+    const priceAsOfIst =
+      rawTs && !isNaN(rawTs.getTime())
+        ? `${new Intl.DateTimeFormat('en-IN', {
+            timeZone: 'Asia/Kolkata',
+            day: '2-digit',
+            month: 'short',
+            year: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: false,
+          }).format(rawTs)} IST`
+        : null;
+    const fundamentalsThrough =
+      latestPeriod?.fiscal_period ||
+      (latestPeriod?.fiscal_year ? `FY${latestPeriod.fiscal_year}` : null);
 
     return (
       <div className="bg-[#11141B] border border-white/[0.07] rounded-xl p-5 shadow-[0_1px_0_0_rgba(255,255,255,0.04)_inset] relative overflow-hidden">
@@ -701,12 +722,19 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
               )}
             </div>
 
-            <p className="text-xs text-slate-400 flex items-center gap-3 font-mono">
+            <div className="text-xs text-slate-400 flex items-center gap-2.5 flex-wrap font-mono">
               <span>Currency: <strong className="text-slate-200">{currency} ({curSymbol})</strong></span>
-              {last_synced_at && (
-                <span>• Synced: <strong className="text-slate-300 font-mono text-[11px]">{new Date(last_synced_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</strong></span>
+              {priceAsOfIst && (
+                <span className="px-2 py-0.5 rounded bg-white/[0.03] border border-white/[0.06] text-[11px] text-slate-300 whitespace-nowrap">
+                  Price as of <strong className="text-white">{priceAsOfIst}</strong>
+                </span>
               )}
-            </p>
+              {fundamentalsThrough && (
+                <span className="px-2 py-0.5 rounded bg-cyan-500/10 border border-cyan-500/20 text-[11px] text-cyan-300 whitespace-nowrap">
+                  Fundamentals through <strong className="text-cyan-200">{fundamentalsThrough}</strong>
+                </span>
+              )}
+            </div>
           </div>
 
           {/* Large Tabular Price, Inline P/E, Market Cap & Icon-Only Refresh */}
@@ -714,15 +742,15 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
             {marketPrice != null && (
               <div className="text-left md:text-right pr-3 md:border-r md:border-white/[0.08]">
                 <div className="text-[10px] uppercase font-mono font-medium text-slate-400 tracking-wider">Market Price</div>
-                <div className="text-2xl font-bold font-mono text-white tabular-nums tracking-tight">
+                <div className="text-2xl font-bold font-mono text-white tabular-nums tracking-tight whitespace-nowrap">
                   {formatPerShare(marketPrice, currency)}
                 </div>
-                <div className="flex items-center gap-2 text-[11px] font-mono text-slate-400 mt-0.5">
+                <div className="flex items-center gap-2 text-[11px] font-mono text-slate-400 mt-0.5 whitespace-nowrap">
                   {peRatio != null && (
                     <span>P/E: <strong className="text-slate-200 tabular-nums">{formatMultiple(peRatio)}</strong></span>
                   )}
                   {mCap != null && (
-                    <span>• MCap: <strong className="text-slate-200 tabular-nums">{formatFinancialValue(mCap, currency)}</strong></span>
+                    <span>• MCap: <strong className="text-slate-200 tabular-nums whitespace-nowrap">{formatFinancialValue(mCap, currency, { compact: true })}</strong></span>
                   )}
                 </div>
               </div>
@@ -834,11 +862,11 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
                       </div>
                     </div>
                   </td>
-                  <td className="py-3 px-3 text-right text-white font-semibold">
+                  <td className="py-3 px-3 text-right text-white font-semibold whitespace-nowrap">
                     {formatPerShare(peerData.target.price, peerData.target.currency)}
                   </td>
-                  <td className="py-3 px-3 text-right text-slate-200">
-                    {formatFinancialValue(peerData.target.market_cap, peerData.target.currency)}
+                  <td className="py-3 px-3 text-right text-slate-200 whitespace-nowrap">
+                    {formatFinancialValue(peerData.target.market_cap, peerData.target.currency, { compact: true })}
                   </td>
                   <td className="py-3 px-3 text-right">
                     {renderComparisonCell(
@@ -935,11 +963,11 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
                       </div>
                     </div>
                   </td>
-                  <td className="py-3 px-3 text-right text-slate-200">
+                  <td className="py-3 px-3 text-right text-slate-200 whitespace-nowrap">
                     {formatPerShare(peer.price, peer.currency)}
                   </td>
-                  <td className="py-3 px-3 text-right text-slate-300">
-                    {formatFinancialValue(peer.market_cap, peer.currency)}
+                  <td className="py-3 px-3 text-right text-slate-300 whitespace-nowrap">
+                    {formatFinancialValue(peer.market_cap, peer.currency, { compact: true })}
                   </td>
                   <td className="py-3 px-3 text-right text-slate-200">
                     {renderComparisonCell(
@@ -1029,11 +1057,11 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
                       </div>
                     </div>
                   </td>
-                  <td className="py-3 px-3 text-right text-sky-300 font-mono tabular-nums">
+                  <td className="py-3 px-3 text-right text-sky-300 font-mono tabular-nums whitespace-nowrap">
                     {formatPerShare(peerData.sector_median.price, peerData.sector_median.currency)}
                   </td>
-                  <td className="py-3 px-3 text-right text-sky-300 font-mono tabular-nums">
-                    {formatFinancialValue(peerData.sector_median.market_cap, peerData.sector_median.currency)}
+                  <td className="py-3 px-3 text-right text-sky-300 font-mono tabular-nums whitespace-nowrap">
+                    {formatFinancialValue(peerData.sector_median.market_cap, peerData.sector_median.currency, { compact: true })}
                   </td>
                   <td className="py-3 px-3 text-right text-sky-300 font-mono tabular-nums">
                     {formatMultiple(peerData.sector_median.pe_ratio)}
@@ -1319,7 +1347,7 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
           </div>
 
           {/* Clickable Starter Prompt Chips */}
-          <div className="flex items-center gap-2 overflow-x-auto pb-1 scrollbar-thin">
+          <div className="flex flex-wrap items-center gap-2 pb-1">
             <span className="text-[10px] text-slate-400 uppercase font-semibold whitespace-nowrap flex items-center gap-1">
               <Sparkles className="h-3 w-3 text-gold-400" /> Starters:
             </span>
@@ -1362,6 +1390,11 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
                     <span className="inline-flex items-center gap-1 text-[9px] text-emerald-400 bg-emerald-950/40 border border-emerald-500/20 px-2 py-0.5 rounded-full font-mono">
                       <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
                       Live Gemini ({msg.model || 'Gemini'})
+                    </span>
+                  ) : msg.ai_mode === 'verified_db' ? (
+                    <span className="inline-flex items-center gap-1 text-[9px] text-sky-300 bg-sky-950/40 border border-sky-500/20 px-2 py-0.5 rounded-full font-mono">
+                      <span className="h-1.5 w-1.5 rounded-full bg-sky-400" />
+                      Verified SQL Summary
                     </span>
                   ) : (
                     <span className="inline-flex items-center gap-1 text-[9px] text-amber-400 bg-amber-950/40 border border-amber-500/20 px-2 py-0.5 rounded-full font-mono">
@@ -1445,7 +1478,7 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
               </div>
               <div className="flex justify-between items-center py-1 border-b border-navy-800/40">
                 <span className="text-slate-400 font-sans">Market Cap</span>
-                <span className="text-slate-200">{formatFinancialValue(quote?.market_cap, currency)}</span>
+                <span className="text-slate-200 whitespace-nowrap tabular-nums">{formatFinancialValue(quote?.market_cap, currency, { compact: true })}</span>
               </div>
               <div className="flex justify-between items-center py-1 border-b border-navy-800/40">
                 <span className="text-slate-400 font-sans">Operating Margin (OPM)</span>
@@ -1461,7 +1494,7 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
               </div>
               <div className="flex justify-between items-center py-1 border-b border-navy-800/40">
                 <span className="text-slate-400 font-sans">Free Cash Flow</span>
-                <span className="text-emerald-300 font-bold">{formatFinancialValue(latestFcf, currency)}</span>
+                <span className="text-emerald-300 font-bold whitespace-nowrap tabular-nums">{formatFinancialValue(latestFcf, currency, { compact: true })}</span>
               </div>
               <div className="flex justify-between items-center py-1">
                 <span className="text-slate-400 font-sans">Debt-to-Equity</span>
@@ -1542,7 +1575,8 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
       );
     }
 
-    const badgeStyles = getRatingBadgeStyles(verdict);
+    const quantSignal = ov?.quantitative_signal || toQuantitativeSignal(score, verdict);
+    const badgeStyles = getRatingBadgeStyles(quantSignal);
     const dcfIv = ov?.dcf_intrinsic_value;
     const dcfUpside = ov?.dcf_upside_pct;
     const streetMean = ov?.street_target_mean ?? quote?.targetMeanPrice;
@@ -1553,13 +1587,13 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
           <div className="flex items-center gap-2">
             <Award className={`h-4 w-4 ${badgeStyles.text}`} />
             <span className="text-[11px] font-mono uppercase tracking-wider text-slate-400">
-              Quant Verdict
+              Quant Signal
             </span>
           </div>
           <span
             className={`px-3 py-1 rounded-full text-xs font-mono font-bold border ${badgeStyles.pill}`}
           >
-            {verdict}
+            {quantSignal}
           </span>
           <span className="px-2.5 py-1 rounded-lg bg-[#0C0E14] border border-white/[0.06] text-xs font-mono text-white tabular-nums">
             Score: <strong>{Number(score).toFixed(1)}</strong>/100
@@ -1611,20 +1645,20 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
             const isRatio = kpi.label.includes('P/E') || kpi.label.includes('ROE') || kpi.label.includes('Margin') || kpi.label.includes('%');
 
             if (kpi.raw_value !== undefined && kpi.raw_value !== null && !isRatio) {
-              displayVal = formatFinancialValue(kpi.raw_value, currency);
+              displayVal = formatFinancialValue(kpi.raw_value, currency, { compact: true });
             } else if (currency === 'INR') {
               if (typeof displayVal === 'string' && displayVal.startsWith('$') && displayVal.endsWith('M')) {
                 const numericStr = displayVal.replace('$', '').replace('M', '').replace(/,/g, '');
                 const num = parseFloat(numericStr);
                 if (!isNaN(num)) {
-                  displayVal = formatFinancialValue(num, 'INR');
+                  displayVal = formatFinancialValue(num, 'INR', { compact: true });
                 }
               }
             } else if (!isRatio && typeof displayVal === 'string') {
               const cleanStr = displayVal.replace(/[$,]/g, '').trim();
               const num = parseFloat(cleanStr);
               if (!isNaN(num) && (Math.abs(num) >= 1e6 || displayVal.includes('$'))) {
-                displayVal = formatFinancialValue(num, currency || 'USD');
+                displayVal = formatFinancialValue(num, currency || 'USD', { compact: true });
               }
             }
             return (
@@ -1633,7 +1667,7 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
                 className="bg-[#11141B] border border-white/[0.07] rounded-xl p-3.5 flex flex-col justify-between hover:border-white/[0.14] transition-all shadow-[0_1px_0_0_rgba(255,255,255,0.04)_inset]"
               >
                 <div className="text-[10px] font-mono font-medium text-slate-400 uppercase tracking-wider truncate">{kpi.label}</div>
-                <div className="text-base sm:text-lg font-bold font-mono text-white tabular-nums mt-1">
+                <div className="text-base sm:text-lg font-bold font-mono text-white tabular-nums mt-1 whitespace-nowrap">
                   {displayVal}
                 </div>
                 {kpi.change && (
@@ -2573,6 +2607,11 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
                   <span className="inline-flex items-center gap-1 text-[9px] text-emerald-400 bg-emerald-950/40 border border-emerald-500/20 px-2 py-0.5 rounded-full font-mono">
                     <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
                     Live Gemini ({msg.model || 'Gemini'})
+                  </span>
+                ) : msg.ai_mode === 'verified_db' ? (
+                  <span className="inline-flex items-center gap-1 text-[9px] text-sky-300 bg-sky-950/40 border border-sky-500/20 px-2 py-0.5 rounded-full font-mono">
+                    <span className="h-1.5 w-1.5 rounded-full bg-sky-400" />
+                    Verified SQL Summary
                   </span>
                 ) : (
                   <span className="inline-flex items-center gap-1 text-[9px] text-amber-400 bg-amber-950/40 border border-amber-500/20 px-2 py-0.5 rounded-full font-mono">
