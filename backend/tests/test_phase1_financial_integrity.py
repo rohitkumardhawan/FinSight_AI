@@ -305,6 +305,8 @@ def test_excel_model_formulas_and_references_evaluate_cleanly():
 
         assert wb.sheetnames == [
             "Executive Summary",
+            "Checks",
+            "Assumption Log",
             "Data Sheet",
             "HistoricalFS",
             "Common Size",
@@ -320,7 +322,7 @@ def test_excel_model_formulas_and_references_evaluate_cleanly():
             "Reverse DCF",
             "Comps_Val",
         ]
-        for nm in ("SharePrice", "DilutedSharesCr", "MarketCapCr", "LatestCash", "LatestDebt", "FinalWACC", "DCFIntrinsicValue"):
+        for nm in ("SharePrice", "DilutedSharesCr", "MarketCapCr", "LatestCash", "LatestDebt", "FinalWACC", "DCFIntrinsicValue", "CompsWeightedPrice", "TerminalGrowthRate"):
             assert nm in wb.defined_names
 
         # Check Row 38 label on Data Sheet & Shares in Cr (95.92 Cr, NOT 959197790!)

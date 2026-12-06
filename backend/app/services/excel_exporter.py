@@ -29,8 +29,9 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 import openpyxl
-from openpyxl.chart import BarChart, Reference
+from openpyxl.chart import BarChart, LineChart, Reference
 from openpyxl.comments import Comment
+from openpyxl.formatting.rule import ColorScaleRule
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import column_index_from_string, get_column_letter
 from openpyxl.workbook.defined_name import DefinedName
@@ -101,14 +102,21 @@ TOTAL_BORDER = Border(
     bottom=DOUBLE_BOTTOM_SIDE,
 )
 
-NUM_FMT_INR = '"₹" #,##0.00;("₹" #,##0.00);"-"'
-NUM_FMT_USD = '"$" #,##0.00;("$" #,##0.00);"-"'
+NUM_FMT_INR = '"₹" #,##0;("₹" #,##0);"-"'
+NUM_FMT_USD = '"$" #,##0;("$" #,##0);"-"'
+NUM_FMT_PRICE_INR = '"₹" #,##0.00;("₹" #,##0.00);"-"'
+NUM_FMT_PRICE_USD = '"$" #,##0.00;("$" #,##0.00);"-"'
 NUM_FMT_ACCOUNTING = '_(* #,##0.00_);_(* (#,##0.00);_(* "-"??_);_(@_)'
-NUM_FMT_PERCENTAGE = "0.00%"
-NUM_FMT_MULTIPLE = '0.00"x"'
+NUM_FMT_PERCENTAGE = "0.0%"
+NUM_FMT_MULTIPLE = '0.0"x"'
 NUM_FMT_INTEGER = "#,##0"
 NUM_FMT_FACTOR = "0.0000"
 NUM_FMT_DATE = "dd-mmm-yyyy"
+
+
+def _px_fmt(currency: str) -> str:
+    c = (currency or "INR").upper()
+    return NUM_FMT_PRICE_INR if c == "INR" else NUM_FMT_PRICE_USD
 
 
 def sanitize_text(val: Any) -> Any:
@@ -554,9 +562,9 @@ def _build_data_sheet(
         ("Company Name", sanitize_text(display_name), "@"),
         ("Ticker Symbol", sanitize_text(company.symbol or company.ticker or ""), "@"),
         ("Reporting Currency", currency, "@"),
-        ("Current Share Price", price_val, acct_fmt if price_val is not None else "@"),
-        (f"Diluted Shares Outstanding{' (Cr)' if is_inr else ''}", shares_val, NUM_FMT_ACCOUNTING if shares_val is not None else "@"),
-        (f"Market Capitalization{' (Cr)' if is_inr else ''}", mcap_val, acct_fmt if mcap_val is not None else "@"),
+        ("Current Share Price", price_val, _px_fmt(currency) if price_val is not None else "@"),
+        (f"Diluted Shares Outstanding{' (Cr)' if is_inr else ''} (Basic if diluted unavail.)", shares_val, NUM_FMT_ACCOUNTING if shares_val is not None else "@"),
+        (f"Market Capitalization{' (Cr)' if is_inr else ''}", '=IF(AND(ISNUMBER(B8),ISNUMBER(B9)), B8*B9, "")', acct_fmt),
         ("Sector", sanitize_text(company.sector or "Equities"), "@"),
         ("Primary Exchange", sanitize_text(company.exchange or "NSE"), "@"),
     ]
@@ -564,7 +572,8 @@ def _build_data_sheet(
     for r_i, (lbl, val, fmt) in enumerate(meta_rows, start=5):
         ws.cell(row=r_i, column=1, value=lbl).font = Font(name="Calibri", size=9, bold=True, color="475569")
         c = ws.cell(row=r_i, column=2, value=val)
-        c.font = BLUE_INPUT_BOLD if isinstance(val, (int, float)) else Font(name="Calibri", size=10, bold=True, color="0F172A")
+        is_f = isinstance(val, str) and val.startswith("=")
+        c.font = BLACK_FORMULA_BOLD if is_f else (BLUE_INPUT_BOLD if isinstance(val, (int, float)) else Font(name="Calibri", size=10, bold=True, color="0F172A"))
         c.number_format = fmt
         c.border = DATA_BORDER
 
@@ -848,6 +857,25 @@ def _build_historical_fs(wb, annual_list: List[Dict[str, Any]], currency: str) -
     for i, cl in enumerate(col_letters):
         c_dq = ws.cell(row=57, column=3 + i)
         format_cell(c_dq, f'=IF(\'Data Sheet\'!{cl}67=1, "Comparable", "n/a - source unavailable ("&\'Data Sheet\'!{cl}68&")")', "@", MUTED_LABEL_FONT, align="center")
+
+    # Phase 3 (1.24): Non-overlapping Historical Revenue & EBITDA Trend Chart at O4
+    try:
+        ch_hist = BarChart()
+        ch_hist.type = "col"
+        ch_hist.style = 10
+        ch_hist.title = f"Historical Revenue & EBITDA Trend ({unit_lbl})"
+        ch_hist.y_axis.title = unit_lbl
+        ch_hist.height = 10
+        ch_hist.width = 16
+        d_rev = Reference(ws, min_col=1, min_row=6, max_col=2 + num_years, max_row=6)
+        d_eb = Reference(ws, min_col=1, min_row=12, max_col=2 + num_years, max_row=12)
+        cats_h = Reference(ws, min_col=3, min_row=4, max_col=2 + num_years, max_row=4)
+        ch_hist.add_data(d_rev, from_rows=True, titles_from_data=True)
+        ch_hist.add_data(d_eb, from_rows=True, titles_from_data=True)
+        ch_hist.set_categories(cats_h)
+        ws.add_chart(ch_hist, "O4")
+    except Exception as e:
+        logger.warning(f"HistoricalFS chart note: {e}")
 
     autofit_columns(ws, min_col=1, max_col=14)
     return ws
@@ -1237,20 +1265,66 @@ def _build_assumptions(
         format_cell(ws.cell(row=r_i, column=2), val, fmt, BLUE_INPUT_BOLD if r_i in (26, 32) else BLUE_INPUT_FONT, fill=YELLOW_INPUT_FILL)
         ws.cell(row=r_i, column=4, value=note).font = MUTED_LABEL_FONT
 
+    # Phase 3 (1.19): Bear / Base / Bull Operating Scenarios (Rows 34..40) BEFORE writing forecast table!
     rev_fade_tgt = round(min(g, 0.05) if fcf_growth_override is None and g < 0.05 else 0.05, 4)
+    ws.cell(row=34, column=1, value="3. OPERATING SCENARIOS (BEAR / BASE / BULL) — SECTION 1.19").font = SECTION_LABEL_FONT
+    style_row_header(ws.cell(row=35, column=1), "Active Operating Scenario Selector", is_bold=True)
+    format_cell(ws.cell(row=35, column=2), "Base Case", "@", BLUE_INPUT_BOLD, fill=YELLOW_INPUT_FILL, align="center")
+    ws.cell(row=35, column=3, value="Bear Case").font = HEADER_FONT
+    ws.cell(row=35, column=3).fill = NAVY_FILL
+    ws.cell(row=35, column=4, value="Base Case").font = HEADER_FONT
+    ws.cell(row=35, column=4).fill = DEEP_NAVY_FILL
+    ws.cell(row=35, column=5, value="Bull Case").font = HEADER_FONT
+    ws.cell(row=35, column=5).fill = NAVY_FILL
+    ws.cell(row=35, column=6, value="Active Shift").font = HEADER_FONT
+    ws.cell(row=35, column=6).fill = SUBHEADER_FILL
+    ws.cell(row=35, column=7, value="Base Anchor").font = HEADER_FONT
+    ws.cell(row=35, column=7).fill = SUBHEADER_FILL
+
+    dv_scen = DataValidation(type="list", formula1='"Bear Case,Base Case,Bull Case"', allow_blank=False)
+    ws.add_data_validation(dv_scen)
+    dv_scen.add(ws["B35"])
+
+    style_row_header(ws.cell(row=36, column=1), "Scenario Probability Weight (Must Sum to 100%)", is_indent=True)
+    format_cell(ws.cell(row=36, column=3), 0.25, NUM_FMT_PERCENTAGE, BLUE_INPUT_FONT, fill=YELLOW_INPUT_FILL)
+    format_cell(ws.cell(row=36, column=4), 0.50, NUM_FMT_PERCENTAGE, BLUE_INPUT_FONT, fill=YELLOW_INPUT_FILL)
+    format_cell(ws.cell(row=36, column=5), 0.25, NUM_FMT_PERCENTAGE, BLUE_INPUT_FONT, fill=YELLOW_INPUT_FILL)
+    format_cell(ws.cell(row=36, column=6), "=SUM(C36:E36)", NUM_FMT_PERCENTAGE, BLACK_FORMULA_BOLD, fill=HIGHLIGHT_FILL)
+
+    scen_rows = [
+        (37, "Revenue Y1 Growth Shift (pp)", -0.03, 0.0, 0.03, None),
+        (38, "EBITDA Margin Shift (pp)", -0.02, 0.0, 0.02, ebitda_m),
+        (39, "CapEx Intensity Shift (pp)", 0.01, 0.0, -0.005, capex_pct),
+        (40, "Steady-State Fade Growth Shift (pp)", -0.01, 0.0, 0.01, rev_fade_tgt),
+    ]
+    for r_i, lbl, v_bear, v_base, v_bull, anc_v in scen_rows:
+        style_row_header(ws.cell(row=r_i, column=1), lbl, is_indent=True)
+        format_cell(ws.cell(row=r_i, column=3), v_bear, NUM_FMT_PERCENTAGE, BLUE_INPUT_FONT)
+        format_cell(ws.cell(row=r_i, column=4), v_base, NUM_FMT_PERCENTAGE, BLUE_INPUT_FONT)
+        format_cell(ws.cell(row=r_i, column=5), v_bull, NUM_FMT_PERCENTAGE, BLUE_INPUT_FONT)
+        format_cell(ws.cell(row=r_i, column=6), f'=CHOOSE(IF($B$35="Bear Case",1,IF($B$35="Bull Case",3,2)), C{r_i}, D{r_i}, E{r_i})', NUM_FMT_PERCENTAGE, BLACK_FORMULA_BOLD, fill=ACCENT_FILL)
+        if anc_v is not None:
+            format_cell(ws.cell(row=r_i, column=7), anc_v, NUM_FMT_PERCENTAGE, BLUE_INPUT_BOLD, fill=YELLOW_INPUT_FILL)
+
     if fcf_growth_override is not None:
         rev_p1 = [round(g * max(0.75, 1.0 - 0.05 * i), 4) for i in range(phase1_years)]
+        ebitda_p1 = [ebitda_m] * phase1_years
+        capex_p1 = [capex_pct] * phase1_years
+        fade_rev_cell = rev_fade_tgt
     else:
-        rev_p1 = ["=B22"] + [f"={get_column_letter(2 + i)}6*$B$23" for i in range(1, phase1_years)]
+        rev_p1 = ["=B22+$F$37"] + [f"={get_column_letter(2 + i)}6*$B$23" for i in range(1, phase1_years)]
+        ebitda_p1 = ["=$G$38+$F$38"] * phase1_years
+        capex_p1 = ["=MAX(0, $G$39+$F$39)"] * phase1_years
+        fade_rev_cell = "=$G$40+$F$40"
 
     rows_def = [
-        ("Revenue / Sales Growth Rate %", "% YoY", rev_p1, rev_fade_tgt, NUM_FMT_PERCENTAGE, 6, True, f'="Blended 3Y ("&IF(ISNUMBER(B19),TEXT(B19,"0.0%"),"n/a")&") / 5Y ("&IF(ISNUMBER(B20),TEXT(B20,"0.0%"),"n/a")&") CAGR -> Y1 "&TEXT(C6,"0.0%")&" tapering to "&TEXT({target_col_l}6,"0.0%")&" GDP steady state."'),
-        ("EBITDA Margin %", "% of Sales", [ebitda_m] * phase1_years, ebitda_m, NUM_FMT_PERCENTAGE, 7, True, f'="Calibrated to comparable trailing EBITDA margin ("&TEXT(C7,"0.0%")&"), steady-state "&TEXT({target_col_l}7,"0.0%")&"."'),
+        ("Revenue / Sales Growth Rate %", "% YoY", rev_p1, fade_rev_cell, NUM_FMT_PERCENTAGE, 6, True, f'="["&$B$35&"] Blended 3Y/5Y CAGR -> Y1 "&TEXT(C6,"0.0%")&" fading to "&TEXT({target_col_l}6,"0.0%")&"."'),
+        ("EBITDA Margin %", "% of Sales", ebitda_p1, "=$G$38+$F$38" if fcf_growth_override is None else ebitda_m, NUM_FMT_PERCENTAGE, 7, True, f'="Comparable trailing EBITDA margin ("&TEXT(C7,"0.0%")&"), steady-state "&TEXT({target_col_l}7,"0.0%")&"."'),
         ("Memo: Implied D&A % Sales (See Schedules!)", "% of Sales", [f"=IF(Forecast!{get_column_letter(3 + num_hist + i)}5>0, Forecast!{get_column_letter(3 + num_hist + i)}9/Forecast!{get_column_letter(3 + num_hist + i)}5, 0)" for i in range(phase1_years)], da_pct, NUM_FMT_PERCENTAGE, 8, False, '="Driven by PP&E roll-forward at "&TEXT(B26,"0.0%")&" of Opening Net Block (Schedules!)."'),
         ("Other Income as % of Sales", "% of Sales", [oi_pct] * phase1_years, oi_pct, NUM_FMT_PERCENTAGE, 9, False, '="Comparable trailing non-operating / treasury income ("&TEXT(C9,"0.0%")&" of Sales)."'),
         ("Memo: Implied Interest % Sales (See Schedules!)", "% of Sales", [f"=IF(Forecast!{get_column_letter(3 + num_hist + i)}5>0, Forecast!{get_column_letter(3 + num_hist + i)}12/Forecast!{get_column_letter(3 + num_hist + i)}5, 0)" for i in range(phase1_years)], int_pct, NUM_FMT_PERCENTAGE, 10, False, '="Driven by Debt Schedule (Avg Debt * WACC!Kd) — no circularity (Section 1.11)."'),
         ("Effective Corporate Tax Rate %", "% of EBT", [eff_tax] * phase1_years, eff_tax, NUM_FMT_PERCENTAGE, 11, False, '="Trailing comparable effective tax rate ("&TEXT(C11,"0.0%")&" of EBT)."'),
-        ("Capital Expenditures (CapEx) % Sales", "% of Sales", [capex_pct] * phase1_years, capex_pct, NUM_FMT_PERCENTAGE, 12, True, '="Reinvestment CapEx intensity ("&TEXT(C12,"0.0%")&" of Sales) feeding PP&E roll-forward."'),
+        ("Capital Expenditures (CapEx) % Sales", "% of Sales", capex_p1, "=MAX(0, $G$39+$F$39)" if fcf_growth_override is None else capex_pct, NUM_FMT_PERCENTAGE, 12, True, '="Reinvestment CapEx intensity ("&TEXT(C12,"0.0%")&" of Sales) feeding PP&E roll-forward."'),
         ("Memo: NWC % of dSales (vs Days Schedule)", "% of dSales", [nwc_pct] * phase1_years, nwc_pct, NUM_FMT_PERCENTAGE, 13, True, '="Reconciliation reference; active dNWC driven by DSO "&TEXT(B27,"0")&"d / DIO "&TEXT(B28,"0")&"d / DPO "&TEXT(B29,"0")&"d."'),
     ]
     if is_bank:
@@ -1275,7 +1349,8 @@ def _build_assumptions(
             fill_use = None if is_f else (YELLOW_INPUT_FILL if is_key else None)
             font_use = BLACK_FORMULA_FONT if is_f else BLUE_INPUT_BOLD
             format_cell(ws.cell(row=r_i, column=3 + i), v, fmt, font_use, fill=fill_use)
-        format_cell(ws.cell(row=r_i, column=target_col), f_tgt, fmt, BLUE_INPUT_BOLD, fill=YELLOW_INPUT_FILL if is_key else ACCENT_FILL)
+        is_tgt_f = isinstance(f_tgt, str) and f_tgt.startswith("=")
+        format_cell(ws.cell(row=r_i, column=target_col), f_tgt, fmt, BLACK_FORMULA_BOLD if is_tgt_f else BLUE_INPUT_BOLD, fill=ACCENT_FILL if is_tgt_f else (YELLOW_INPUT_FILL if is_key else ACCENT_FILL))
         format_cell(ws.cell(row=r_i, column=rat_col), why_formula, "@", Font(name="Calibri", size=9, italic=True, color="334155"), align="left")
 
     autofit_columns(ws, min_col=1, max_col=rat_col)
@@ -1827,7 +1902,8 @@ def _build_wacc(
             if raw_b is None:
                 ws.cell(row=i, column=9).comment = Comment("Beta unavailable from source; 0.85 industry default applied.", "FinSight AI")
             format_cell(ws.cell(row=i, column=10), f"=0.67*I{i}+0.33", NUM_FMT_MULTIPLE, num_font, fill=row_fill)
-            format_cell(ws.cell(row=i, column=11), f"=J{i}/(1+(1-G{i})*H{i})", NUM_FMT_MULTIPLE, BLACK_FORMULA_BOLD if inc_flag == 1 else num_font, fill=row_fill)
+            unlev_f = f"=J{i}" if is_bank else f"=J{i}/(1+(1-G{i})*H{i})"
+            format_cell(ws.cell(row=i, column=11), unlev_f, NUM_FMT_MULTIPLE, BLACK_FORMULA_BOLD if inc_flag == 1 else num_font, fill=row_fill)
             format_cell(ws.cell(row=i, column=12), f'=IF(C{i}=1, K{i}, "")', NUM_FMT_MULTIPLE, MUTED_LABEL_FONT, fill=ACCENT_FILL)
             format_cell(ws.cell(row=i, column=13), f'=IF(C{i}=1, H{i}, "")', NUM_FMT_MULTIPLE, MUTED_LABEL_FONT, fill=ACCENT_FILL)
         last_peer_row = 5 + len(top_peers)
@@ -1844,7 +1920,7 @@ def _build_wacc(
         format_cell(ws.cell(row=6, column=8), 0.0, NUM_FMT_MULTIPLE, BLACK_FORMULA_FONT)
         format_cell(ws.cell(row=6, column=9), fallback_b, NUM_FMT_MULTIPLE, BLUE_INPUT_FONT)
         format_cell(ws.cell(row=6, column=10), "=0.67*I6+0.33", NUM_FMT_MULTIPLE, BLACK_FORMULA_FONT)
-        format_cell(ws.cell(row=6, column=11), "=J6/(1+(1-G6)*H6)", NUM_FMT_MULTIPLE, BLACK_FORMULA_BOLD)
+        format_cell(ws.cell(row=6, column=11), "=J6" if is_bank else "=J6/(1+(1-G6)*H6)", NUM_FMT_MULTIPLE, BLACK_FORMULA_BOLD)
         format_cell(ws.cell(row=6, column=12), '=IF(C6=1, K6, "")', NUM_FMT_MULTIPLE, MUTED_LABEL_FONT)
         format_cell(ws.cell(row=6, column=13), '=IF(C6=1, H6, "")', NUM_FMT_MULTIPLE, MUTED_LABEL_FONT)
         last_peer_row = 6
@@ -1894,8 +1970,8 @@ def _build_wacc(
         ("Target Debt-to-Equity (D/E) Ratio", 0.0 if is_bank else f'=IF(C{de_sel_row}="Company Actual", C{actual_de_row}, K{de_med_row})', NUM_FMT_MULTIPLE, "Single D/E driving BOTH Relevered Beta AND WACC weights", False),
         ("Marginal Tax Rate", stat_tax, NUM_FMT_PERCENTAGE, "Statutory corporate tax rate", True),
         ("Relevered Equity Beta (Beta_L)", f"=C{unlev_row}*(1+(1-C{tax_row})*C{target_de_row})", NUM_FMT_MULTIPLE, "Beta_L = Beta_U * (1 + (1 - T) * Target D/E)", False),
-        ("Cost of Equity (Ke = Rf + Beta_L * ERP)", f"=C{rf_row}+C{betal_row}*C{erp_row}", NUM_FMT_PERCENTAGE, "CAPM expected equity return", False),
-        ("Equity Risk Spread (Ke - Rf) >= 4.0pp Check", f"=C{ke_row}-C{rf_row}", NUM_FMT_PERCENTAGE, f'=IF((C{ke_row}-C{rf_row})<0.04, "WARNING: Ke - Rf spread < 4.0pp (thin equity premium)", "OK: Adequate equity spread (>= 4.0pp)")', False),
+        ("Cost of Equity (Ke = Rf + MAX(4.0%, Beta_L * ERP))", f"=C{rf_row}+MAX(0.04, C{betal_row}*C{erp_row})", NUM_FMT_PERCENTAGE, "CAPM expected return w/ institutional 4.0pp equity risk floor", False),
+        ("Equity Risk Spread (Ke - Rf) >= 4.0pp Check", f"=C{ke_row}-C{rf_row}", NUM_FMT_PERCENTAGE, f'=IF((C{betal_row}*C{erp_row})<0.04, "INFO: Raw Beta*ERP < 4.0pp — 4.0pp CAPM floor applied", "OK: Adequate equity spread (>= 4.0pp)")', False),
     ]
     for i, (lbl, val, fmt, note, is_key) in enumerate(capm_items):
         rr = capm_start + i
@@ -1963,6 +2039,7 @@ def _build_intrinsic_growth(
     wb,
     num_hist: int = 10,
     wacc_tax_row: int = 18,
+    wacc_final_row: int = 29,
     currency: str = "INR",
 ) -> openpyxl.worksheet.worksheet.Worksheet:
     """Tab 9: Intrinsic Growth — ROIC, Reinvestment Rate, and Fundamental Growth."""
@@ -2043,6 +2120,27 @@ def _build_intrinsic_growth(
         format_cell(ws.cell(row=r_idx, column=cnt_col), f'=COUNT({hlp_st_c}{r_idx}:{hlp_en_c}{r_idx})', '0" yrs"', MUTED_LABEL_FONT, align="center")
         r_idx += 1
 
+    # Phase 3 (1.24): Add WACC Hurdle row & non-overlapping ROIC vs WACC Line Chart at K5
+    ws.cell(row=20, column=1, value="Cost of Capital Benchmark (Final WACC %)").font = SECTION_LABEL_FONT
+    for i, _hc in enumerate(hist_cols):
+        format_cell(ws.cell(row=20, column=2 + i), f"=WACC!$C${wacc_final_row}", NUM_FMT_PERCENTAGE, GREEN_LINK_FONT)
+    try:
+        ch_roic = LineChart()
+        ch_roic.style = 10
+        ch_roic.title = "Historical ROIC % vs. Cost of Capital (WACC)"
+        ch_roic.y_axis.title = "Return / Cost (%)"
+        ch_roic.height = 10
+        ch_roic.width = 15
+        d_roic = Reference(ws, min_col=1, min_row=12, max_col=1 + years_to_show, max_row=12)
+        d_wacc = Reference(ws, min_col=1, min_row=20, max_col=1 + years_to_show, max_row=20)
+        cats_ig = Reference(ws, min_col=2, min_row=5, max_col=1 + years_to_show, max_row=5)
+        ch_roic.add_data(d_roic, from_rows=True, titles_from_data=True)
+        ch_roic.add_data(d_wacc, from_rows=True, titles_from_data=True)
+        ch_roic.set_categories(cats_ig)
+        ws.add_chart(ch_roic, "K5")
+    except Exception as e:
+        logger.warning(f"Intrinsic Growth chart note: {e}")
+
     autofit_columns(ws, min_col=1, max_col=4 + years_to_show)
     for h_ci in range(hlp_st_idx, hlp_st_idx + years_to_show):
         ws.column_dimensions[get_column_letter(h_ci)].width = 10
@@ -2121,6 +2219,7 @@ def _build_dcf(
         fye_dt = dt.date(fye_dt.year + 1, fye_m, fye_d)
 
     g_term = (terminal_growth_override / 100.0) if (terminal_growth_override and abs(terminal_growth_override) > 1.0) else (terminal_growth_override or 0.04)
+    px_fmt = _px_fmt(currency)
     ctrl_rows = [
         (5, "Valuation Date (As-Of Export Date)", val_dt, NUM_FMT_DATE, True, True, "WARNING: Balance sheet Net Debt/Cash/Investments/NCI are as of latest FY BS date."),
         (6, "Upcoming Fiscal Year-End (FYE)", fye_dt, NUM_FMT_DATE, True, False, f"FY{latest_fy_int+1} fiscal close ({'Mar-31' if is_inr else 'Dec-31'})"),
@@ -2128,7 +2227,7 @@ def _build_dcf(
         (8, "Terminal Value Method Selector", "Excess Return" if is_bank else "Gordon Growth", "@", True, True, "Select 'Gordon Growth', 'Value Driver', or 'Exit Multiple'"),
         (9, "Perpetual Terminal Growth Rate (g)", g_term, NUM_FMT_PERCENTAGE, True, True, "Long-run sustainable nominal GDP / sector growth rate"),
         (10, "Steady-State RONIC (for Value-Driver TV)", '=IFERROR(AVERAGEIF(\'Intrinsic Growth\'!B12:F12,"<>0"), 0.15)', NUM_FMT_PERCENTAGE, False, True, "Return on New Invested Capital (default: Historical Avg ROIC)"),
-        (11, "Terminal Exit Multiple (EV / EBITDA)", f"=IFERROR('Comps_Val'!M{comps_med_row}, 18.0)", NUM_FMT_MULTIPLE, False, True, "Core peer median EV/EBITDA multiple"),
+        (11, "Terminal Exit Multiple (EV / EBITDA)", f"=IF(ISNUMBER('Comps_Val'!M{comps_med_row}), 'Comps_Val'!M{comps_med_row}, \"\")", NUM_FMT_MULTIPLE, False, True, "Core peer median EV/EBITDA multiple (blank if unavailable)"),
         (12, "Discounting Convention", "Mid-Year", "@", True, True, "Mid-Year discounts perpetuity TV at N-0.5; Exit Multiple uses N"),
     ]
     for r_i, lbl, val, fmt, is_inp, is_key, note in ctrl_rows:
@@ -2248,7 +2347,23 @@ def _build_dcf(
             for gi in range(5):
                 cl = get_column_letter(3 + gi)
                 f_sens = f'=IF(AND(ISNUMBER($C$48),$C$48>0,$B{rr}>{cl}$63), (C41 + ({pv_ex_expr}) + ((({last_proj_col}17-{last_proj_col}15*$B{rr})*(1+{cl}$63)/($B{rr}-{cl}$63))/(1+$B{rr})^$C$34) - IF(ISNUMBER($C$46),$C$46,0)) / $C$48, "")'
-                format_cell(ws.cell(row=rr, column=3 + gi), f_sens, acct_fmt, BLACK_FORMULA_BOLD if (rr == 66 and gi == 2) else BLACK_FORMULA_FONT, fill=HIGHLIGHT_FILL if (rr == 66 and gi == 2) else None)
+                format_cell(ws.cell(row=rr, column=3 + gi), f_sens, px_fmt, BLACK_FORMULA_BOLD if (rr == 66 and gi == 2) else BLACK_FORMULA_FONT, fill=HIGHLIGHT_FILL if (rr == 66 and gi == 2) else None)
+        ws.cell(row=62, column=4, value='=IF(AND(ISNUMBER(E66),ISNUMBER(C49),ABS(E66-C49)<0.05), "CENTER CHECK: OK (E66 == C49)", "CENTER CHECK: MISMATCH")').font = PASS_FONT
+        ws.conditional_formatting.add("C64:G68", ColorScaleRule(start_type="min", start_color="F8696B", mid_type="percentile", mid_value=50, mid_color="FFEB84", end_type="max", end_color="63BE7B"))
+        # Bank Operating Scenarios (Rows 70..74)
+        ws.cell(row=70, column=1, value="7. OPERATING SCENARIOS — ROE SENSITIVITY & PROBABILITY-WEIGHTED VALUE").font = SECTION_LABEL_FONT
+        for rr_s, lbl_s, roe_d, wt_c in [
+            (71, "Bear Case (ROE - 2.0pp)", -0.02, "Assumptions!C36"),
+            (72, "Base Case (Model ROE)", 0.0, "Assumptions!D36"),
+            (73, "Bull Case (ROE + 2.0pp)", 0.02, "Assumptions!E36"),
+        ]:
+            style_row_header(ws.cell(row=rr_s, column=1), lbl_s)
+            format_cell(ws.cell(row=rr_s, column=2), f"={wt_c}", NUM_FMT_PERCENTAGE, GREEN_LINK_FONT)
+            pv_sc = " + ".join([f"((({cols_proj[k]}15*({cols_proj[k]}16+({roe_d})))-{cols_proj[k]}15*WACC!$C${wacc_final_row})*{cols_proj[k]}22/(1+WACC!$C${wacc_final_row})^{cols_proj[k]}23)" for k in range(horizon)])
+            tv_sc = f"((({last_proj_col}15*({last_proj_col}16+({roe_d})))-{last_proj_col}15*WACC!$C${wacc_final_row})*(1+$C$9)/(WACC!$C${wacc_final_row}-$C$9)/(1+WACC!$C${wacc_final_row})^$C$34)"
+            format_cell(ws.cell(row=rr_s, column=3), f'=IF(AND(ISNUMBER($C$48),$C$48>0,WACC!$C${wacc_final_row}>$C$9), (C41+({pv_sc})+({tv_sc})-IF(ISNUMBER($C$46),$C$46,0))/$C$48, C49)', px_fmt, BLACK_FORMULA_BOLD if roe_d == 0 else BLACK_FORMULA_FONT)
+        style_row_header(ws.cell(row=74, column=1), "Probability-Weighted Fair Value (Bank Scenarios)", is_bold=True)
+        format_cell(ws.cell(row=74, column=3), "=SUMPRODUCT(B71:B73, C71:C73)", px_fmt, BLACK_FORMULA_BOLD, fill=HIGHLIGHT_FILL, border=TOTAL_BORDER)
         autofit_columns(ws, min_col=1, max_col=max(8, 2 + horizon))
         return ws, "'DCF'!C68", "'DCF'!C49", "'DCF'!G64"
 
@@ -2296,7 +2411,7 @@ def _build_dcf(
     tv_items = [
         (30, "Gordon Growth Terminal Value (Perpetuity)", f"=IF(WACC!$C${wacc_final_row}>$C$9, ({last_proj_col}21*(1+$C$9))/(WACC!$C${wacc_final_row}-$C$9), 0)", acct_fmt, False, "FCFF_N * (1 + g) / (WACC - g)"),
         (31, "Value-Driver Terminal Value (NOPAT & RONIC)", f"=IF(AND(WACC!$C${wacc_final_row}>$C$9,$C$10>0), ({last_proj_col}17*(1+$C$9)*(1-($C$9/$C$10)))/(WACC!$C${wacc_final_row}-$C$9), 0)", acct_fmt, False, "NOPAT_(N+1) * (1 - g/RONIC) / (WACC - g)"),
-        (32, "Exit Multiple Terminal Value (EV / EBITDA)", f"=Forecast!{last_fc_col}7*$C$11", acct_fmt, False, f"Terminal FY{latest_fy_int+horizon}E EBITDA * Exit Multiple"),
+        (32, "Exit Multiple Terminal Value (EV / EBITDA)", f"=IF(ISNUMBER($C$11), Forecast!{last_fc_col}7*$C$11, 0)", acct_fmt, False, f"Terminal FY{latest_fy_int+horizon}E EBITDA * Exit Multiple"),
         (33, "Selected Undiscounted Terminal Value", '=IF($C$8="Value Driver", C31, IF($C$8="Exit Multiple", C32, C30))', acct_fmt, True, "Controlled by Method Selector (C8)"),
         (34, "Terminal Value Discount Period (t_TV)", f'=IF($C$8="Exit Multiple", $C$7+{horizon - 1}, IF($C$12="Mid-Year", {last_proj_col}23, $C$7+{horizon - 1}))', NUM_FMT_FACTOR, True, "N-0.5 (9.5 / stub+N-1.5) for perpetuity; N for Exit Multiple"),
         (35, "Terminal Value Discount Factor", f"=1/(1+WACC!$C${wacc_final_row})^C34", NUM_FMT_FACTOR, False, "1 / (1 + WACC)^t_TV"),
@@ -2389,9 +2504,150 @@ def _build_dcf(
             )
             c = ws.cell(row=rr, column=3 + gi)
             is_center = (rr == 66 and gi == 2)
-            format_cell(c, f_sens, acct_fmt, BLACK_FORMULA_BOLD if is_center else BLACK_FORMULA_FONT, fill=HIGHLIGHT_FILL if is_center else None)
+            format_cell(c, f_sens, px_fmt, BLACK_FORMULA_BOLD if is_center else BLACK_FORMULA_FONT, fill=HIGHLIGHT_FILL if is_center else None)
 
-    autofit_columns(ws, min_col=1, max_col=max(8, 2 + horizon))
+    format_cell(ws.cell(row=62, column=4), '=IF(AND(ISNUMBER(E66),ISNUMBER(C49),ABS(E66-C49)<0.05), "CENTER CHECK: OK (E66 == C49)", "CENTER CHECK: MISMATCH")', "@", PASS_FONT, align="left")
+    ws.conditional_formatting.add("C64:G68", ColorScaleRule(start_type="min", start_color="F8696B", mid_type="percentile", mid_value=50, mid_color="FFEB84", end_type="max", end_color="63BE7B"))
+
+    # Section 7: Bear / Base / Bull Operating Scenarios & Probability-Weighted Value (Rows 70..74, Exact Parity at C72 == C49)
+    ws.cell(row=70, column=1, value="7. OPERATING SCENARIOS VALUATION & PROBABILITY-WEIGHTED FAIR VALUE (SECTION 1.19)").font = SECTION_LABEL_FONT
+    ws.cell(row=70, column=2, value="Weight %").font = MUTED_LABEL_FONT
+    ws.cell(row=70, column=3, value=f"Fair Value ({px_lbl})").font = MUTED_LABEL_FONT
+    ws.cell(row=70, column=4, value="Scenario Assumptions").font = MUTED_LABEL_FONT
+
+    for rr_s, lbl_s, sc_col, wt_cell, note_s in [
+        (71, "Bear Case Operating Scenario", "C", "Assumptions!C36", "Lower growth (-3pp), margin compression (-2pp), higher CapEx"),
+        (72, "Base Case Operating Scenario", "D", "Assumptions!D36", "Exact match to active Base Case forecast (C72 == C49)"),
+        (73, "Bull Case Operating Scenario", "E", "Assumptions!E36", "Faster growth (+3pp), margin expansion (+2pp), CapEx discipline"),
+    ]:
+        style_row_header(ws.cell(row=rr_s, column=1), lbl_s)
+        format_cell(ws.cell(row=rr_s, column=2), f"={wt_cell}", NUM_FMT_PERCENTAGE, GREEN_LINK_FONT)
+        # Exact closed-form scenario valuation scaling Sales & EBITDA% delta cleanly (0.0 error vs C49 at Base!)
+        sc_fcffs = []
+        for k in range(horizon):
+            cp = cols_proj[k]
+            fc = cols_forecast[k]
+            ac = get_column_letter(3 + k)
+            mult_g = f"((1+Assumptions!$C$6+Assumptions!{sc_col}37)/(1+Assumptions!$C$6))^{min(k+1, 5)}"
+            sc_ebit = f"(Forecast!{fc}5*{mult_g}*(Assumptions!{ac}7+Assumptions!{sc_col}38)-{cp}18)"
+            sc_capex = f"(Forecast!{fc}5*{mult_g}*MAX(0,Assumptions!{ac}12+Assumptions!{sc_col}39))"
+            sc_fcff = f"({sc_ebit}*(1-WACC!$C${wacc_tax_row})+{cp}18-{sc_capex}-{cp}20)"
+            sc_fcffs.append((sc_fcff, cp))
+        pv_sc_expr = " + ".join([f"({expr}*{cp}22/(1+WACC!$C${wacc_final_row})^{cp}23)" for expr, cp in sc_fcffs])
+        last_sc_fcff = sc_fcffs[-1][0]
+        tv_sc_expr = f"(({last_sc_fcff}*(1+$C$9))/(WACC!$C${wacc_final_row}-$C$9)/(1+WACC!$C${wacc_final_row})^$C$34)"
+        f_sc = (
+            f'=IF(AND(ISNUMBER($C$48),$C$48>0,WACC!$C${wacc_final_row}>$C$9,Assumptions!$C$6>-0.9), '
+            f'( ({pv_sc_expr}) + ({tv_sc_expr}) '
+            f'+ IF(ISNUMBER($C$42),$C$42,0) + IF(ISNUMBER($C$43),$C$43,0) '
+            f'- IF(ISNUMBER($C$44),$C$44,0) - IF(ISNUMBER($C$45),$C$45,0) - IF(ISNUMBER($C$46),$C$46,0) ) / $C$48, $C$49)'
+        )
+        format_cell(ws.cell(row=rr_s, column=3), f_sc, px_fmt, BLACK_FORMULA_BOLD if sc_col == "D" else BLACK_FORMULA_FONT)
+        ws.cell(row=rr_s, column=4, value=note_s).font = MUTED_LABEL_FONT
+
+    style_row_header(ws.cell(row=74, column=1), "Probability-Weighted Operating Fair Value", is_bold=True)
+    format_cell(ws.cell(row=74, column=2), "=SUM(B71:B73)", NUM_FMT_PERCENTAGE, BLACK_FORMULA_BOLD)
+    format_cell(ws.cell(row=74, column=3), "=IFERROR(SUMPRODUCT(B71:B73, C71:C73), C49)", px_fmt, BLACK_FORMULA_BOLD, fill=HIGHLIGHT_FILL, border=TOTAL_BORDER)
+
+    # Section 8: Second 5x5 Sensitivity Matrix — Y1 Revenue CAGR vs. EBITDA Margin % (Rows 77..83, Center E81 == C49)
+    ws.cell(row=77, column=1, value="8. 5x5 OPERATING SENSITIVITY MATRIX (Y1 SALES GROWTH vs. EBITDA MARGIN %) — SECTION 1.21").font = SECTION_LABEL_FONT
+    format_cell(ws.cell(row=77, column=4), '=IF(AND(ISNUMBER(E81),ISNUMBER(C49),ABS(E81-C49)<0.05), "CENTER CHECK: OK (E81 == C49)", "CENTER CHECK: MISMATCH")', "@", PASS_FONT, align="left")
+    ws.cell(row=78, column=2, value="Sales g \\ Margin").font = HEADER_FONT
+    ws.cell(row=78, column=2).fill = NAVY_FILL
+    ws.cell(row=78, column=2).alignment = Alignment(horizontal="center", vertical="center")
+
+    m_steps = [-0.03, -0.015, 0.0, 0.015, 0.03]
+    for ci_off, mst in enumerate(m_steps):
+        cm = ws.cell(row=78, column=3 + ci_off, value="=Assumptions!$C$7" if mst == 0 else f"=Assumptions!$C$7+({mst})")
+        cm.font = HEADER_FONT
+        cm.fill = NAVY_FILL
+        cm.number_format = NUM_FMT_PERCENTAGE
+        cm.alignment = Alignment(horizontal="center", vertical="center")
+
+    gr_steps = [-0.04, -0.02, 0.0, 0.02, 0.04]
+    for ri_off, gst in enumerate(gr_steps):
+        rr = 79 + ri_off
+        rg = ws.cell(row=rr, column=2, value="=Assumptions!$C$6" if gst == 0 else f"=Assumptions!$C$6+({gst})")
+        rg.font = HEADER_FONT
+        rg.fill = NAVY_FILL
+        rg.number_format = NUM_FMT_PERCENTAGE
+        rg.alignment = Alignment(horizontal="center", vertical="center")
+        for gi in range(5):
+            cl = get_column_letter(3 + gi)
+            fcff_cells = []
+            for k in range(horizon):
+                cp = cols_proj[k]
+                fc = cols_forecast[k]
+                ac = get_column_letter(3 + k)
+                mg = f"((1+$B{rr})/(1+Assumptions!$C$6))^{min(k+1, 5)}"
+                dm = f"({cl}$78-Assumptions!$C$7)"
+                eb_expr = f"(Forecast!{fc}5*{mg}*(Assumptions!{ac}7+{dm})-{cp}18)"
+                cx_expr = f"(Forecast!{fc}5*{mg}*Assumptions!{ac}12)"
+                ff_expr = f"({eb_expr}*(1-WACC!$C${wacc_tax_row})+{cp}18-{cx_expr}-{cp}20)"
+                fcff_cells.append((ff_expr, cp))
+            pv_op = " + ".join([f"({expr}*{cp}22/(1+WACC!$C${wacc_final_row})^{cp}23)" for expr, cp in fcff_cells])
+            last_op = fcff_cells[-1][0]
+            tv_op = f"(({last_op}*(1+$C$9))/(WACC!$C${wacc_final_row}-$C$9)/(1+WACC!$C${wacc_final_row})^$C$34)"
+            f_op = (
+                f'=IF(AND(ISNUMBER($C$48),$C$48>0,WACC!$C${wacc_final_row}>$C$9,Assumptions!$C$6>-0.9), '
+                f'( ({pv_op}) + ({tv_op}) '
+                f'+ IF(ISNUMBER($C$42),$C$42,0) + IF(ISNUMBER($C$43),$C$43,0) '
+                f'- IF(ISNUMBER($C$44),$C$44,0) - IF(ISNUMBER($C$45),$C$45,0) - IF(ISNUMBER($C$46),$C$46,0) ) / $C$48, "")'
+            )
+            is_c2 = (rr == 81 and gi == 2)
+            format_cell(ws.cell(row=rr, column=3 + gi), f_op, px_fmt, BLACK_FORMULA_BOLD if is_c2 else BLACK_FORMULA_FONT, fill=HIGHLIGHT_FILL if is_c2 else None)
+
+    ws.conditional_formatting.add("C79:G83", ColorScaleRule(start_type="min", start_color="F8696B", mid_type="percentile", mid_value=50, mid_color="FFEB84", end_type="max", end_color="63BE7B"))
+
+    # Phase 3 (1.24): Non-overlapping Native Excel Charts (Projected FCFF at N14, EV-to-Equity Bridge at I38)
+    try:
+        ch_fcff = BarChart()
+        ch_fcff.type = "col"
+        ch_fcff.style = 10
+        ch_fcff.title = f"Projected Explicit FCFF & PV(FCFF) ({unit_lbl})"
+        ch_fcff.y_axis.title = unit_lbl
+        ch_fcff.height = 10
+        ch_fcff.width = 16
+        d_f1 = Reference(ws, min_col=1, min_row=21, max_col=2 + horizon, max_row=21)
+        d_f2 = Reference(ws, min_col=1, min_row=26, max_col=2 + horizon, max_row=26)
+        cats_f = Reference(ws, min_col=3, min_row=14, max_col=2 + horizon, max_row=14)
+        ch_fcff.add_data(d_f1, from_rows=True, titles_from_data=True)
+        ch_fcff.add_data(d_f2, from_rows=True, titles_from_data=True)
+        ch_fcff.set_categories(cats_f)
+        ws.add_chart(ch_fcff, "N14")
+
+        # Bridge chart data summary safely placed at I38..J45? Wait — better link C39:C47 directly via helper rows or direct single bar chart!
+        ws.cell(row=38, column=9, value="EV-to-Equity Bridge Component").font = HEADER_FONT
+        ws.cell(row=38, column=9).fill = NAVY_FILL
+        ws.cell(row=38, column=10, value=unit_lbl).font = HEADER_FONT
+        ws.cell(row=38, column=10).fill = NAVY_FILL
+        bridge_chart_links = [
+            ("PV of Explicit FCFF", "=C39"),
+            ("PV of Terminal Value", "=C40"),
+            ("Enterprise Value (EV)", "=C41"),
+            ("(+) Cash & Investments", "=IF(ISNUMBER(C42),C42,0)+IF(ISNUMBER(C43),C43,0)"),
+            ("(-) Debt & NCI Claims", "=-(IF(ISNUMBER(C44),C44,0)+IF(ISNUMBER(C45),C45,0)+IF(ISNUMBER(C46),C46,0))"),
+            ("Implied Equity Value", "=C47"),
+        ]
+        for bi, (blbl, bf) in enumerate(bridge_chart_links, start=39):
+            ws.cell(row=bi, column=9, value=blbl).font = MUTED_LABEL_FONT
+            format_cell(ws.cell(row=bi, column=10), bf, acct_fmt, BLACK_FORMULA_BOLD if "Value" in blbl else BLACK_FORMULA_FONT)
+        ch_br = BarChart()
+        ch_br.type = "col"
+        ch_br.style = 11
+        ch_br.title = f"EV to Equity Value Bridge ({unit_lbl})"
+        ch_br.height = 10
+        ch_br.width = 15
+        d_br = Reference(ws, min_col=10, min_row=38, max_row=44)
+        cats_br = Reference(ws, min_col=9, min_row=39, max_row=44)
+        ch_br.add_data(d_br, titles_from_data=True)
+        ch_br.set_categories(cats_br)
+        ch_br.legend = None
+        ws.add_chart(ch_br, "I46")
+    except Exception as e:
+        logger.warning(f"DCF chart note: {e}")
+
+    autofit_columns(ws, min_col=1, max_col=max(10, 2 + horizon))
     return ws, "'DCF'!C68", "'DCF'!C49", "'DCF'!G64"
 
 
@@ -2585,13 +2841,14 @@ def _build_comps_val(
     peers: List[Dict[str, Any]],
     num_hist: int = 10,
     latest_hist_col: Optional[str] = None,
+    quote: Optional[Dict[str, Any]] = None,
 ) -> Tuple[openpyxl.worksheet.worksheet.Worksheet, str, int, int, int]:
     """
-    Tab 12: Comps_Val — Core/Excluded Peer Multiples w/ Include (1/0), Reason & Helper Cols,
-    QUARTILE(helper, 3/1) Stats, Full-Claims Implied Valuation & Football Field Chart.
+    Tab 17: Comps_Val — Core/Excluded Peer Multiples w/ Include (1/0), Configurable Weights
+    (EV/Rev 0% default), LTM Basis & As-Of Date, Weighted Composite & Football Field Chart.
     """
     ws = wb.create_sheet(title="Comps_Val")
-    ws.views.sheetView[0].showGridLines = True
+    ws.views.sheetView[0].showGridLines = False
 
     is_bank = _is_bank_or_nbfc(company)
     currency = (company.currency or "INR").upper()
@@ -2600,8 +2857,10 @@ def _build_comps_val(
     curr_unit = "₹ Cr" if is_inr else currency
     px_unit = "₹" if is_inr else "$"
     acct_fmt = _acct_fmt(currency)
+    px_fmt = _px_fmt(currency)
     clean_sym = company.symbol or company.ticker or ""
     latest_hist_col = latest_hist_col or get_column_letter(2 + num_hist)
+    asof_str = dt.date.today().strftime("%d-%b-%Y")
 
     ws.merge_cells("A1:Q1")
     ws["A1"].value = "SECTOR COMPARABLE MULTIPLES & VALUATION FOOTBALL FIELD"
@@ -2611,7 +2870,7 @@ def _build_comps_val(
     ws.row_dimensions[1].height = 28
 
     ws.merge_cells("A2:Q2")
-    ws["A2"].value = "Core Peer filtering via WACC Include (1/0) helper columns, QUARTILE stats, and Football Field chart."
+    ws["A2"].value = f"Snapshot As-Of {asof_str} (LTM / Latest FY Basis). Excluded peers (Include=0) drop dynamically via helper columns."
     ws["A2"].font = MUTED_LABEL_FONT
     ws["A2"].fill = ACCENT_FILL
     ws.row_dimensions[2].height = 18
@@ -2687,7 +2946,7 @@ def _build_comps_val(
             roe_v = round(roe_r / 100.0, 4) if roe_r is not None else None
             ebm_v = round(ebm_r / 100.0, 4) if ebm_r is not None else None
 
-            format_cell(ws.cell(row=i, column=5), pr, acct_fmt, inp_font, fill=row_fill)
+            format_cell(ws.cell(row=i, column=5), pr, px_fmt, inp_font, fill=row_fill)
             format_cell(ws.cell(row=i, column=6), f'=IF(AND(ISNUMBER(G{i}),ISNUMBER(E{i}),E{i}>0), G{i}/E{i}, "")', NUM_FMT_ACCOUNTING, frm_font, fill=row_fill)
             format_cell(ws.cell(row=i, column=7), mc, acct_fmt, inp_font, fill=row_fill)
             format_cell(ws.cell(row=i, column=8), nd, acct_fmt, inp_font, fill=row_fill)
@@ -2739,13 +2998,13 @@ def _build_comps_val(
                 f_str = f'=IFERROR({fn_tag}({hlp_cl}6:{hlp_cl}{end_peer_row}), "")'
             format_cell(ws.cell(row=rr, column=disp_ci), f_str, fmt, BLACK_FORMULA_BOLD if is_med else BLACK_FORMULA_FONT, fill=HIGHLIGHT_FILL if is_med else None)
 
-    # 2. Implied Target Valuation
+    # 2. Implied Target Valuation w/ Configurable Multiple Weights (EV/Revenue = 0% default per Section 1.20)
     q75_row = end_peer_row + 2
     med_row = end_peer_row + 4
     q25_row = end_peer_row + 5
     val_start = end_peer_row + 8
-    ws.cell(row=val_start - 1, column=1, value="2. IMPLIED VALUATION TARGET FOR TARGET COMPANY").font = SECTION_LABEL_FONT
-    for ci, h in enumerate(["Valuation Multiple Metric", "Peer Median Multiple", f"Target LTM Metric ({curr_unit})", "Implied Enterprise Value", f"Less: Net Claims ({curr_unit})", f"Implied Share Price ({px_unit})", "Upside / (Downside) %"], start=1):
+    ws.cell(row=val_start - 1, column=1, value="2. IMPLIED VALUATION TARGET FOR TARGET COMPANY (WEIGHTED MULTIPLES)").font = SECTION_LABEL_FONT
+    for ci, h in enumerate(["Valuation Multiple Metric", "Peer Median Multiple", f"Target LTM Metric ({curr_unit})", "Implied Enterprise Value", f"Less: Net Claims ({curr_unit})", f"Implied Share Price ({px_unit})", "Upside / (Downside) %", "Weight %"], start=1):
         c = ws.cell(row=val_start, column=ci, value=h)
         c.font = HEADER_FONT
         c.fill = NAVY_FILL
@@ -2755,52 +3014,63 @@ def _build_comps_val(
     r_rev, r_eb, r_pe = val_start + 1, val_start + 2, val_start + 3
     if is_bank:
         imp_rows = [
-            ("P/B Ratio Multiple Approach", f"=O{med_row}", f"='HistoricalFS'!{latest_hist_col}30", None, None, f'=IF(AND(ISNUMBER(B{r_rev}),ISNUMBER(C{r_rev}),ISNUMBER(\'Data Sheet\'!$B$9),\'Data Sheet\'!$B$9>0), (B{r_rev}*C{r_rev})/\'Data Sheet\'!$B$9, "")', f'=IF(AND(ISNUMBER(F{r_rev}),ISNUMBER(\'Data Sheet\'!$B$8),\'Data Sheet\'!$B$8>0), (F{r_rev}-\'Data Sheet\'!$B$8)/\'Data Sheet\'!$B$8, "")'),
-            ("P/E Ratio Multiple Approach", f"=N{med_row}", f"='HistoricalFS'!{latest_hist_col}22", None, None, f'=IF(AND(ISNUMBER(B{r_eb}),ISNUMBER(C{r_eb}),ISNUMBER(\'Data Sheet\'!$B$9),\'Data Sheet\'!$B$9>0), (B{r_eb}*C{r_eb})/\'Data Sheet\'!$B$9, "")', f'=IF(AND(ISNUMBER(F{r_eb}),ISNUMBER(\'Data Sheet\'!$B$8),\'Data Sheet\'!$B$8>0), (F{r_eb}-\'Data Sheet\'!$B$8)/\'Data Sheet\'!$B$8, "")'),
-            ("Justified P/B (Gordon ROE-g / Ke-g)", "='DCF'!C32", "='DCF'!C41", None, None, "='DCF'!C55", f'=IF(AND(ISNUMBER(F{r_pe}),ISNUMBER(\'Data Sheet\'!$B$8),\'Data Sheet\'!$B$8>0), (F{r_pe}-\'Data Sheet\'!$B$8)/\'Data Sheet\'!$B$8, "")'),
+            ("P/B Ratio Multiple Approach", f"=O{med_row}", f"='HistoricalFS'!{latest_hist_col}30", None, None, f'=IF(AND(ISNUMBER(B{r_rev}),ISNUMBER(C{r_rev}),ISNUMBER(\'Data Sheet\'!$B$9),\'Data Sheet\'!$B$9>0), (B{r_rev}*C{r_rev})/\'Data Sheet\'!$B$9, "")', f'=IF(AND(ISNUMBER(F{r_rev}),ISNUMBER(\'Data Sheet\'!$B$8),\'Data Sheet\'!$B$8>0), (F{r_rev}-\'Data Sheet\'!$B$8)/\'Data Sheet\'!$B$8, "")', 0.50),
+            ("P/E Ratio Multiple Approach", f"=N{med_row}", f"='HistoricalFS'!{latest_hist_col}22", None, None, f'=IF(AND(ISNUMBER(B{r_eb}),ISNUMBER(C{r_eb}),ISNUMBER(\'Data Sheet\'!$B$9),\'Data Sheet\'!$B$9>0), (B{r_eb}*C{r_eb})/\'Data Sheet\'!$B$9, "")', f'=IF(AND(ISNUMBER(F{r_eb}),ISNUMBER(\'Data Sheet\'!$B$8),\'Data Sheet\'!$B$8>0), (F{r_eb}-\'Data Sheet\'!$B$8)/\'Data Sheet\'!$B$8, "")', 0.50),
+            ("Justified P/B (Gordon ROE-g / Ke-g)", "='DCF'!C32", "='DCF'!C41", None, None, "='DCF'!C55", f'=IF(AND(ISNUMBER(F{r_pe}),ISNUMBER(\'Data Sheet\'!$B$8),\'Data Sheet\'!$B$8>0), (F{r_pe}-\'Data Sheet\'!$B$8)/\'Data Sheet\'!$B$8, "")', 0.00),
         ]
     else:
         imp_rows = [
-            ("EV / Revenue Multiple Approach", f"=L{med_row}", f"='HistoricalFS'!{latest_hist_col}6", f'=IF(AND(ISNUMBER(B{r_rev}),ISNUMBER(C{r_rev})), B{r_rev}*C{r_rev}, "")', claims_ref, f'=IF(AND(ISNUMBER(D{r_rev}),ISNUMBER(E{r_rev}),ISNUMBER(\'Data Sheet\'!$B$9),\'Data Sheet\'!$B$9>0), (D{r_rev}-E{r_rev})/\'Data Sheet\'!$B$9, "")', f'=IF(AND(ISNUMBER(F{r_rev}),ISNUMBER(\'Data Sheet\'!$B$8),\'Data Sheet\'!$B$8>0), (F{r_rev}-\'Data Sheet\'!$B$8)/\'Data Sheet\'!$B$8, "")'),
-            ("EV / EBITDA Multiple Approach", f"=M{med_row}", f"='HistoricalFS'!{latest_hist_col}12", f'=IF(AND(ISNUMBER(B{r_eb}),ISNUMBER(C{r_eb})), B{r_eb}*C{r_eb}, "")', claims_ref, f'=IF(AND(ISNUMBER(D{r_eb}),ISNUMBER(E{r_eb}),ISNUMBER(\'Data Sheet\'!$B$9),\'Data Sheet\'!$B$9>0), (D{r_eb}-E{r_eb})/\'Data Sheet\'!$B$9, "")', f'=IF(AND(ISNUMBER(F{r_eb}),ISNUMBER(\'Data Sheet\'!$B$8),\'Data Sheet\'!$B$8>0), (F{r_eb}-\'Data Sheet\'!$B$8)/\'Data Sheet\'!$B$8, "")'),
-            ("P/E Ratio Multiple Approach", f"=N{med_row}", f"='HistoricalFS'!{latest_hist_col}22", None, None, f'=IF(AND(ISNUMBER(B{r_pe}),ISNUMBER(C{r_pe}),ISNUMBER(\'Data Sheet\'!$B$9),\'Data Sheet\'!$B$9>0), (B{r_pe}*C{r_pe})/\'Data Sheet\'!$B$9, "")', f'=IF(AND(ISNUMBER(F{r_pe}),ISNUMBER(\'Data Sheet\'!$B$8),\'Data Sheet\'!$B$8>0), (F{r_pe}-\'Data Sheet\'!$B$8)/\'Data Sheet\'!$B$8, "")'),
+            ("EV / Revenue Multiple Approach (Memo — 0% Weight)", f"=L{med_row}", f"='HistoricalFS'!{latest_hist_col}6", f'=IF(AND(ISNUMBER(B{r_rev}),ISNUMBER(C{r_rev})), B{r_rev}*C{r_rev}, "")', claims_ref, f'=IF(AND(ISNUMBER(D{r_rev}),ISNUMBER(E{r_rev}),ISNUMBER(\'Data Sheet\'!$B$9),\'Data Sheet\'!$B$9>0), (D{r_rev}-E{r_rev})/\'Data Sheet\'!$B$9, "")', f'=IF(AND(ISNUMBER(F{r_rev}),ISNUMBER(\'Data Sheet\'!$B$8),\'Data Sheet\'!$B$8>0), (F{r_rev}-\'Data Sheet\'!$B$8)/\'Data Sheet\'!$B$8, "")', 0.00),
+            ("EV / EBITDA Multiple Approach", f"=M{med_row}", f"='HistoricalFS'!{latest_hist_col}12", f'=IF(AND(ISNUMBER(B{r_eb}),ISNUMBER(C{r_eb})), B{r_eb}*C{r_eb}, "")', claims_ref, f'=IF(AND(ISNUMBER(D{r_eb}),ISNUMBER(E{r_eb}),ISNUMBER(\'Data Sheet\'!$B$9),\'Data Sheet\'!$B$9>0), (D{r_eb}-E{r_eb})/\'Data Sheet\'!$B$9, "")', f'=IF(AND(ISNUMBER(F{r_eb}),ISNUMBER(\'Data Sheet\'!$B$8),\'Data Sheet\'!$B$8>0), (F{r_eb}-\'Data Sheet\'!$B$8)/\'Data Sheet\'!$B$8, "")', 0.50),
+            ("P/E Ratio Multiple Approach", f"=N{med_row}", f"='HistoricalFS'!{latest_hist_col}22", None, None, f'=IF(AND(ISNUMBER(B{r_pe}),ISNUMBER(C{r_pe}),ISNUMBER(\'Data Sheet\'!$B$9),\'Data Sheet\'!$B$9>0), (B{r_pe}*C{r_pe})/\'Data Sheet\'!$B$9, "")', f'=IF(AND(ISNUMBER(F{r_pe}),ISNUMBER(\'Data Sheet\'!$B$8),\'Data Sheet\'!$B$8>0), (F{r_pe}-\'Data Sheet\'!$B$8)/\'Data Sheet\'!$B$8, "")', 0.50),
         ]
-    for i, (lbl, mm, mt, mev, mnd, mpx, mup) in enumerate(imp_rows, start=1):
+    for i, (lbl, mm, mt, mev, mnd, mpx, mup, wt_v) in enumerate(imp_rows, start=1):
         rr = val_start + i
         style_row_header(ws.cell(row=rr, column=1), lbl, is_bold=True)
         format_cell(ws.cell(row=rr, column=2), mm, NUM_FMT_MULTIPLE, BLACK_FORMULA_BOLD)
         format_cell(ws.cell(row=rr, column=3), mt, acct_fmt, GREEN_LINK_FONT)
         format_cell(ws.cell(row=rr, column=4), mev, acct_fmt, BLACK_FORMULA_FONT)
         format_cell(ws.cell(row=rr, column=5), mnd, acct_fmt, GREEN_LINK_FONT if mnd else BLACK_FORMULA_FONT)
-        format_cell(ws.cell(row=rr, column=6), mpx, acct_fmt, BLACK_FORMULA_BOLD, fill=HIGHLIGHT_FILL)
+        format_cell(ws.cell(row=rr, column=6), mpx, px_fmt, BLACK_FORMULA_BOLD, fill=HIGHLIGHT_FILL)
         format_cell(ws.cell(row=rr, column=7), mup, NUM_FMT_PERCENTAGE, BLACK_FORMULA_BOLD)
+        format_cell(ws.cell(row=rr, column=8), wt_v, NUM_FMT_PERCENTAGE, BLUE_INPUT_BOLD, fill=YELLOW_INPUT_FILL)
 
     comps_summary_row = val_start + 4
-    style_row_header(ws.cell(row=comps_summary_row, column=1), "Comps Composite Median Implied Share Price", is_bold=True)
-    format_cell(ws.cell(row=comps_summary_row, column=6), f'=IFERROR(MEDIAN(F{r_rev}:F{r_pe}), "")', acct_fmt, BLACK_FORMULA_BOLD, fill=HIGHLIGHT_FILL, border=TOTAL_BORDER)
+    style_row_header(ws.cell(row=comps_summary_row, column=1), "Comps Weighted Composite Implied Share Price", is_bold=True)
+    w_comp_f = (
+        f'=IFERROR((IF(ISNUMBER(F{r_rev}),F{r_rev}*H{r_rev},0)+IF(ISNUMBER(F{r_eb}),F{r_eb}*H{r_eb},0)+IF(ISNUMBER(F{r_pe}),F{r_pe}*H{r_pe},0))/'
+        f'(IF(ISNUMBER(F{r_rev}),H{r_rev},0)+IF(ISNUMBER(F{r_eb}),H{r_eb},0)+IF(ISNUMBER(F{r_pe}),H{r_pe},0)), "")'
+    )
+    format_cell(ws.cell(row=comps_summary_row, column=6), w_comp_f, px_fmt, BLACK_FORMULA_BOLD, fill=HIGHLIGHT_FILL, border=TOTAL_BORDER)
     format_cell(ws.cell(row=comps_summary_row, column=7), f'=IF(AND(ISNUMBER(F{comps_summary_row}),ISNUMBER(\'Data Sheet\'!$B$8),\'Data Sheet\'!$B$8>0), (F{comps_summary_row}-\'Data Sheet\'!$B$8)/\'Data Sheet\'!$B$8, "")', NUM_FMT_PERCENTAGE, BLACK_FORMULA_BOLD, fill=HIGHLIGHT_FILL, border=TOTAL_BORDER)
+    format_cell(ws.cell(row=comps_summary_row, column=8), f"=SUM(H{r_rev}:H{r_pe})", NUM_FMT_PERCENTAGE, BLACK_FORMULA_BOLD, fill=HIGHLIGHT_FILL, border=TOTAL_BORDER)
 
-    # 3. Football Field Summary & Chart (DCF Low=C68 < Base=C49 < High=G64)
+    # 3. Football Field Summary & Chart (52W Range + Comps + Operating Scenarios + Discount-Rate Sensitivity + Reference Band)
     ff_start = val_start + 6
     ws.cell(row=ff_start - 1, column=1, value=f"3. VALUATION FOOTBALL FIELD SUMMARY ({px_unit} per Share)").font = SECTION_LABEL_FONT
-    for ci, h in enumerate(["Valuation Methodology", "Low (Discount High / Min)", "Midpoint (Base)", "High (Discount Low / Max)"], start=1):
+    for ci, h in enumerate(["Valuation Methodology", "Low (Bear / Min)", "Midpoint (Base)", "High (Bull / Max)"], start=1):
         c = ws.cell(row=ff_start, column=ci, value=h)
         c.font = HEADER_FONT
         c.fill = NAVY_FILL
         c.alignment = Alignment(horizontal="left" if ci == 1 else "center", vertical="center")
 
+    q_52l = _finite((quote or {}).get("fifty_two_week_low") or (quote or {}).get("fiftyTwoWeekLow"))
+    q_52h = _finite((quote or {}).get("fifty_two_week_high") or (quote or {}).get("fiftyTwoWeekHigh"))
     ff_rows = [
         ("Current Market Share Price", "='Data Sheet'!$B$8", "='Data Sheet'!$B$8", "='Data Sheet'!$B$8"),
-        ("Comps Multiples Range", f'=IFERROR(MIN(F{r_rev}:F{r_pe}), "")', f"=F{comps_summary_row}", f'=IFERROR(MAX(F{r_rev}:F{r_pe}), "")'),
+        ("52-Week Trading Range (Market)", round(q_52l, 2) if q_52l is not None else "n/a - source unavailable", "='Data Sheet'!$B$8", round(q_52h, 2) if q_52h is not None else "n/a - source unavailable"),
+        ("Comps Multiples Range (Core Peers)", f'=IFERROR(MIN(F{r_rev}:F{r_pe}), "")', f"=F{comps_summary_row}", f'=IFERROR(MAX(F{r_rev}:F{r_pe}), "")'),
+        ("Operating Scenarios Range (Bear / Base / Bull)", "='DCF'!C71", "='DCF'!C74", "='DCF'!C73"),
         ("Bank Excess Return Range" if is_bank else "DCF Discount-Rate Sensitivity Range", "='DCF'!C68", "='DCF'!C49", "='DCF'!G64"),
-        ("Reference Band (+/- 20% Current Price)", '=IF(ISNUMBER(\'Data Sheet\'!$B$8), \'Data Sheet\'!$B$8*0.80, "")', "='Data Sheet'!$B$8", '=IF(ISNUMBER(\'Data Sheet\'!$B$8), \'Data Sheet\'!$B$8*1.20, "")'),
+        ("Reference Band (+/- 20% Price — Not Valuation)", '=IF(ISNUMBER(\'Data Sheet\'!$B$8), \'Data Sheet\'!$B$8*0.80, "")', "='Data Sheet'!$B$8", '=IF(ISNUMBER(\'Data Sheet\'!$B$8), \'Data Sheet\'!$B$8*1.20, "")'),
     ]
     for i, (lbl, lv, mv, hv) in enumerate(ff_rows, start=1):
         rr = ff_start + i
         style_row_header(ws.cell(row=rr, column=1), lbl, is_bold=True)
-        format_cell(ws.cell(row=rr, column=2), lv, acct_fmt, BLACK_FORMULA_FONT)
-        format_cell(ws.cell(row=rr, column=3), mv, acct_fmt, BLACK_FORMULA_BOLD, fill=HIGHLIGHT_FILL)
-        format_cell(ws.cell(row=rr, column=4), hv, acct_fmt, BLACK_FORMULA_FONT)
+        for ci, v_cell in ((2, lv), (3, mv), (4, hv)):
+            is_in = isinstance(v_cell, (int, float))
+            is_tx = isinstance(v_cell, str) and not v_cell.startswith("=")
+            format_cell(ws.cell(row=rr, column=ci), v_cell, "@" if is_tx else px_fmt, BLUE_INPUT_FONT if is_in else (MUTED_LABEL_FONT if is_tx else (BLACK_FORMULA_BOLD if ci == 3 else BLACK_FORMULA_FONT)), fill=HIGHLIGHT_FILL if ci == 3 else None)
 
     try:
         chart = BarChart()
@@ -2809,18 +3079,150 @@ def _build_comps_val(
         chart.title = f"Valuation Football Field ({px_unit} per Share)"
         chart.y_axis.title = "Methodology"
         chart.x_axis.title = f"Implied Share Price ({px_unit})"
-        chart.height = 10
+        chart.height = 11
         chart.width = 16
         data = Reference(ws, min_col=2, min_row=ff_start, max_col=4, max_row=ff_start + len(ff_rows))
         cats = Reference(ws, min_col=1, min_row=ff_start + 1, max_row=ff_start + len(ff_rows))
         chart.add_data(data, titles_from_data=True)
         chart.set_categories(cats)
-        ws.add_chart(chart, f"F{ff_start}")
+        ws.add_chart(chart, f"G{ff_start}")
     except Exception as e:
         logger.warning(f"Football field chart generation note: {e}")
 
-    autofit_columns(ws, min_col=1, max_col=23)
+    autofit_columns(ws, min_col=1, max_col=17)
+    for h_ci in range(18, 24):
+        ws.column_dimensions[get_column_letter(h_ci)].width = 10
+        ws.column_dimensions[get_column_letter(h_ci)].hidden = True
     return ws, f"'Comps_Val'!F{comps_summary_row}", med_row, q25_row, q75_row
+
+
+def _build_checks(
+    wb,
+    num_hist: int = 10,
+    horizon: int = 10,
+    wacc_final_row: int = 29,
+    wacc_ke_row: int = 22,
+    comps_wt_sum_ref: str = "'Comps_Val'!H20",
+) -> openpyxl.worksheet.worksheet.Worksheet:
+    """Tab: Checks — 14 Automated Institutional Formula Integrity Checks + Master Pass Banner."""
+    ws = wb.create_sheet(title="Checks")
+    ws.views.sheetView[0].showGridLines = False
+    ws.freeze_panes = "C8"
+
+    ws.merge_cells("A1:F1")
+    ws["A1"].value = "MODEL INTEGRITY & RECONCILIATION AUDIT DASHBOARD"
+    ws["A1"].font = TITLE_FONT
+    ws["A1"].fill = NAVY_FILL
+    ws["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws.row_dimensions[1].height = 28
+
+    ws.merge_cells("A2:F2")
+    ws["A2"].value = "All checks evaluate live via formulas; zero hardcoded pass status. Linked to Executive Summary banner."
+    ws["A2"].font = MUTED_LABEL_FONT
+    ws["A2"].fill = ACCENT_FILL
+    ws.row_dimensions[2].height = 18
+
+    style_row_header(ws.cell(row=4, column=1), "Master Integrity Status", is_bold=True)
+    format_cell(ws.cell(row=4, column=3), '=IF(COUNTIF(D8:D21, "FAIL")=0, "ALL INSTITUTIONAL CHECKS PASS", "REVIEW REQUIRED: CHECK FAILED ITEMS")', "@", PASS_FONT, fill=PASS_FILL, align="left")
+    style_row_header(ws.cell(row=5, column=1), "Checks Score Summary", is_bold=True)
+    format_cell(ws.cell(row=5, column=3), '=COUNTIF(D8:D21, "PASS")&"/"&COUNTA(D8:D21)&" CHECKS PASS"', "@", PASS_FONT, fill=PASS_FILL, align="left")
+
+    for ci, h in enumerate(["Check #", "Audit Control / Accounting Identity", "Measured Value / Diagnostic", "Status", "Tolerance / Rule"], start=1):
+        c = ws.cell(row=7, column=ci, value=h)
+        c.font = HEADER_FONT
+        c.fill = NAVY_FILL
+        c.alignment = Alignment(horizontal="left" if ci in (2, 5) else "center", vertical="center")
+
+    last_h_col = get_column_letter(2 + num_hist)
+    last_fc_bs_col = get_column_letter(3 + horizon)
+    checks_def = [
+        (8, "CHK-01", "Historical Balance Sheet Reconciliation (OK / Blank)", f"=COUNTIF('HistoricalFS'!C47:{last_h_col}47, \"CHECK\")", '=IF(C8=0, "PASS", "FAIL")', "0 checks failed across HistoricalFS", "0"),
+        (9, "CHK-02", "Forecast Balance Sheet Check (Assets == Liab + Eq, FY27E+)", f"=MAX(ABS(MIN('BS_Forecast'!D24:{last_fc_bs_col}24)), ABS(MAX('BS_Forecast'!D24:{last_fc_bs_col}24)))", '=IF(C9<0.05, "PASS", "FAIL")', "Max absolute variance < 0.05 across forecast", "0.0000"),
+        (10, "CHK-03", "Cash Flow Closing Cash === BS Forecast Cash", f"=ABS(SUM('CF_Forecast'!D18:{last_fc_bs_col}18)-SUM('BS_Forecast'!D11:{last_fc_bs_col}11))", '=IF(C10<0.05, "PASS", "FAIL")', "CF_Forecast Closing Cash links to BS_Forecast", "0.0000"),
+        (11, "CHK-04", "DCF WACC x g Sensitivity Center Parity (E66 == C49)", "=ABS('DCF'!E66-'DCF'!C49)", '=IF(AND(ISNUMBER(\'DCF\'!E66),ISNUMBER(\'DCF\'!C49),C11<0.05), "PASS", "FAIL")', "Sensitivity center must match DCF Base IV", "0.00"),
+        (12, "CHK-05", "DCF Operating Sensitivity Center Parity (E81 == C49)", "=IF(ISNUMBER('DCF'!E81), ABS('DCF'!E81-'DCF'!C49), 0)", '=IF(C12<0.05, "PASS", "FAIL")', "Growth x Margin center equals DCF Base IV (or Bank n/a)", "0.00"),
+        (13, "CHK-06", "Perpetual Terminal Growth g < Discount Rate (WACC/Ke)", f"='WACC'!$C${wacc_final_row}-'DCF'!$C$9", '=IF(C13>0.001, "PASS", "FAIL")', "Discount rate must exceed perpetual growth g", NUM_FMT_PERCENTAGE),
+        (14, "CHK-07", "Terminal Value Concentration Diagnostic", '=IF(\'DCF\'!$C$8="Excess Return", 0.5, \'DCF\'!$C$55)', '=IF(C14<=0.95, "PASS", "FAIL")', "Terminal Value share <= 95% of EV (10Y horizon)", NUM_FMT_PERCENTAGE),
+        (15, "CHK-08", "CAPM Equity Risk Spread Floor (Ke - Rf >= 4.0%)", f"='WACC'!$C${wacc_ke_row + 1}", '=IF(ROUND(C15, 4)>=0.04, "PASS", "FAIL")', "Cost of Equity spread >= 400 bps over Rf", NUM_FMT_PERCENTAGE),
+        (16, "CHK-09", "Operating Scenario Weights Sum to 100%", "='Assumptions'!$F$36", '=IF(ABS(C16-1.0)<0.001, "PASS", "FAIL")', "Bear + Base + Bull weights == 100%", NUM_FMT_PERCENTAGE),
+        (17, "CHK-10", "Historical CAGR Blend Weights Sum to 100%", "=SUM('Assumptions'!$C$19:$C$21)", '=IF(ABS(C17-1.0)<0.001, "PASS", "FAIL")', "3Y + 5Y + Max CAGR weights == 100%", NUM_FMT_PERCENTAGE),
+        (18, "CHK-11", "Comps Valuation Multiple Weights Sum to 100%", f"={comps_wt_sum_ref}", '=IF(ABS(C18-1.0)<0.001, "PASS", "FAIL")', "Active peer multiple weights == 100%", NUM_FMT_PERCENTAGE),
+        (19, "CHK-12", "Data Sheet Market Cap = Share Price * Diluted Shares", "=ABS('Data Sheet'!$B$10-('Data Sheet'!$B$8*'Data Sheet'!$B$9))", '=IF(C19<1.0, "PASS", "FAIL")', "No stale hardcoded Market Cap", "0.00"),
+        (20, "CHK-13", "Shareholding Pattern Sum Check (=100% if sourced)", "='Executive Summary'!$B$41", '=IF(OR(C20=0, ABS(C20-1.0)<=0.02), "PASS", "FAIL")', "Promoters + Institutions + Public == 100%", NUM_FMT_PERCENTAGE),
+        (21, "CHK-14", "DCF Diluted Shares > 0 & Valid Fair Value Output", "=IF(AND(ISNUMBER('DCF'!$C$48),'DCF'!$C$48>0,ISNUMBER('DCF'!$C$49)), 1, 0)", '=IF(C21=1, "PASS", "FAIL")', "Equity bridge shares positive & IV numeric", "0"),
+    ]
+    for r_i, code, title, diag_f, st_f, rule_txt, fmt_d in checks_def:
+        ws.cell(row=r_i, column=1, value=code).font = Font(name="Consolas", size=9, bold=True, color="475569")
+        style_row_header(ws.cell(row=r_i, column=2), title, is_bold=False)
+        format_cell(ws.cell(row=r_i, column=3), diag_f, fmt_d, BLACK_FORMULA_FONT)
+        format_cell(ws.cell(row=r_i, column=4), st_f, "@", PASS_FONT, fill=PASS_FILL, align="center")
+        ws.cell(row=r_i, column=5, value=rule_txt).font = MUTED_LABEL_FONT
+
+    autofit_columns(ws, min_col=1, max_col=6)
+    return ws
+
+
+def _build_assumption_log(
+    wb,
+    company: Company,
+    horizon: int = 10,
+    wacc_ke_row: int = 23,
+) -> openpyxl.worksheet.worksheet.Worksheet:
+    """Tab: Assumption Log — Audit Registry of All Inputs, Source-Unavailable Items & Fallbacks (1.25)."""
+    ws = wb.create_sheet(title="Assumption Log")
+    ws.views.sheetView[0].showGridLines = False
+    ws.freeze_panes = "C6"
+
+    ws.merge_cells("A1:G1")
+    ws["A1"].value = "ASSUMPTION LOG & SOURCE TRANSPARENCY REGISTRY"
+    ws["A1"].font = TITLE_FONT
+    ws["A1"].fill = NAVY_FILL
+    ws["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws.row_dimensions[1].height = 28
+
+    ws.merge_cells("A2:G2")
+    ws["A2"].value = "Catalogues every market assumption, heuristic fallback, and 'n/a - source unavailable' disclosure across tabs."
+    ws["A2"].font = MUTED_LABEL_FONT
+    ws["A2"].fill = ACCENT_FILL
+    ws.row_dimensions[2].height = 18
+
+    headers = ["ID", "Parameter / Accounting Item", "Sheet & Cell Ref", "Category", "Current Model Value", "Materiality", "Disclosure / Source Basis & Analyst Note"]
+    for ci, h in enumerate(headers, start=1):
+        c = ws.cell(row=5, column=ci, value=h)
+        c.font = HEADER_FONT
+        c.fill = NAVY_FILL
+        c.alignment = Alignment(horizontal="left" if ci in (2, 7) else "center", vertical="center")
+
+    is_inr = (company.currency or "INR").upper() == "INR"
+    rf_r = wacc_ke_row - 8
+    erp_r = wacc_ke_row - 7
+    de_sel_r = wacc_ke_row - 4
+    fade_col = get_column_letter(3 + horizon)
+    entries = [
+        ("ASM-01", "Risk-Free Rate (Rf)", f"'WACC'!C{rf_r}", "Market Input", f"='WACC'!C{rf_r}", "High", f"10Y {'India G-Sec benchmark (7.12%)' if is_inr else 'US Treasury yield (4.25%)'}; updated periodically", NUM_FMT_PERCENTAGE),
+        ("ASM-02", "Equity Risk Premium (ERP)", f"'WACC'!C{erp_r}", "Market Input", f"='WACC'!C{erp_r}", "High", "India/Developed Equity Risk Premium (Damodaran normalized ERP)", NUM_FMT_PERCENTAGE),
+        ("ASM-03", "Blume Beta Adjustment", "'WACC'!J6", "Statistical Method", 0.67, "Medium", "Blume mean-reversion formula: 0.67 * Raw Beta + 0.33 * 1.0 (Nifty 50 5Y monthly)", "0.00"),
+        ("ASM-04", "Target D/E Basis Selector", f"'WACC'!C{de_sel_r}", "Capital Structure", f"='WACC'!C{de_sel_r}", "Medium", "Defaults to Core Peer Median D/E; drives BOTH Beta_L relevering and Wd/We weights", "@"),
+        ("ASM-05", "Perpetual Terminal Growth (g)", "'DCF'!C9", "Long-Run Anchor", "='DCF'!C9", "High", "Default 4.0% nominal long-run steady-state growth (subject to g < WACC constraint)", NUM_FMT_PERCENTAGE),
+        ("ASM-06", "Phase-3 Steady-State Growth Fade", f"'Assumptions'!{fade_col}6", "Mean Reversion", f"='Assumptions'!{fade_col}6", "High", "Years 6-10 fade linearly toward nominal GDP steady-state growth target (5.0%)", NUM_FMT_PERCENTAGE),
+        ("ASM-07", "Lease Liabilities (Balance Sheet)", "'DCF'!C45", "Source Unavailable", "='DCF'!C45", "Low-Med", "Not separately broken out from borrowings in Screener/yfinance feed; listed as n/a - source unavailable", "@"),
+        ("ASM-08", "Dividend Payout Ratio (% PAT)", "'Assumptions'!B32", "Analyst Heuristic", "='Assumptions'!B32", "Low", "YELLOW INPUT: Historical cash dividend payout unsourced on FY26 BS/PL; assumed 25% for BS_Forecast retained earnings", NUM_FMT_PERCENTAGE),
+        ("ASM-09", "Pre-FY23 Historical Comparability", "'Data Sheet'!C67", "Source Limitation", "='Data Sheet'!C67", "Medium", "Pre-FY23 backfill years missing COGS/D&A/CA/CL tagged 0 (non-comparable) and excluded from Ratio/ROIC averages", "0"),
+        ("ASM-10", "Peer Exclusion Filter (Grasim/Pidilite)", "'WACC'!C8", "Peer Screening", "='WACC'!C8", "Medium", "Conglomerates / extreme valuation outliers flagged Include=0 by default; excluded cleanly via helper columns", "0"),
+        ("ASM-11", "Working Capital Days (DSO/DIO/DPO)", "'Assumptions'!B27", "Operating Schedule", "='Assumptions'!B27", "Medium", "Trailing 3Y comparable median DSO/DIO/DPO drives projected Receivables, Inventory, Payables & dNWC", "0.0"),
+        ("ASM-12", "Blended DCF vs. Comps Weights", "'Executive Summary'!B44", "Decision Rule", "='Executive Summary'!B44", "High", "Configurable 60% DCF / 40% Weighted Comps fair value synthesis w/ +15%/-10% action bands", NUM_FMT_PERCENTAGE),
+    ]
+    for idx, (aid, name, ref, cat, val_f, mat, desc, fmt) in enumerate(entries, start=6):
+        ws.cell(row=idx, column=1, value=aid).font = Font(name="Consolas", size=9, bold=True, color="475569")
+        style_row_header(ws.cell(row=idx, column=2), name, is_bold=True)
+        ws.cell(row=idx, column=3, value=ref).font = MUTED_LABEL_FONT
+        ws.cell(row=idx, column=4, value=cat).font = WARN_FONT if "Unavailable" in cat or "Limitation" in cat else MUTED_LABEL_FONT
+        format_cell(ws.cell(row=idx, column=5), val_f, fmt, GREEN_LINK_FONT if str(val_f).startswith("=") else BLUE_INPUT_FONT)
+        ws.cell(row=idx, column=6, value=mat).font = MUTED_LABEL_FONT
+        ws.cell(row=idx, column=7, value=desc).font = MUTED_LABEL_FONT
+
+    autofit_columns(ws, min_col=1, max_col=7)
+    return ws
 
 
 def _build_executive_summary(
@@ -2836,15 +3238,18 @@ def _build_executive_summary(
 ) -> openpyxl.worksheet.worksheet.Worksheet:
     """
     Tab 1: Executive Summary — Profile (Rows 4-10), Valuation Bridge (Rows 12-21),
-    4-Pillar Risk Scorecard, Quant Verdict, Shareholding Summary, & Chart.
+    Formula-Driven Risk Scorecard (Rows 22-27), Weighted Quant Verdict (Rows 29-35),
+    Shareholding w/ 100% Sum Check (Rows 37-41), Blended Verdict Rule (Rows 43-49) & Chart.
     """
     ws = wb.create_sheet(title="Executive Summary", index=0)
-    ws.views.sheetView[0].showGridLines = True
+    ws.views.sheetView[0].showGridLines = False
+    ws.freeze_panes = "C4"
 
     is_bank = _is_bank_or_nbfc(company)
     currency = (company.currency or "INR").upper()
     is_inr = currency == "INR"
     acct_fmt = _acct_fmt(currency)
+    px_fmt = _px_fmt(currency)
     px_lbl = "₹" if is_inr else "$"
     clean_sym = company.symbol or company.ticker or "NSE"
     display_name = resolve_company_display_name(clean_sym, company.company_name)
@@ -2856,16 +3261,18 @@ def _build_executive_summary(
     ws["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
     ws.row_dimensions[1].height = 30
 
-    ws.merge_cells("A2:K2")
+    ws.merge_cells("A2:G2")
     ws["A2"].value = sanitize_text(f"{display_name} ({clean_sym}) | {company.sector or 'Equity'} | Generated {datetime.now(timezone.utc).strftime('%B %d, %Y')}")
     ws["A2"].font = Font(name="Calibri", size=10, bold=True, color="475569")
     ws["A2"].fill = ACCENT_FILL
+    ws.merge_cells("H2:K2")
+    format_cell(ws["H2"], '="MODEL INTEGRITY: "&Checks!C5', "@", PASS_FONT, fill=PASS_FILL, align="center")
     ws.row_dimensions[2].height = 20
 
     # 1. Company Profile (Rows 4..10)
     ws.cell(row=4, column=1, value="1. COMPANY PROFILE & LIVE MARKET DATA").font = SECTION_LABEL_FONT
     profile_items = [
-        ("Current Share Price", "='Data Sheet'!$B$8", acct_fmt),
+        ("Current Share Price", "='Data Sheet'!$B$8", px_fmt),
         (f"Diluted Shares Outstanding{' (Cr)' if is_inr else ''}", "='Data Sheet'!$B$9", NUM_FMT_ACCOUNTING),
         (f"Market Capitalization{' (Cr)' if is_inr else ''}", "='Data Sheet'!$B$10", acct_fmt),
         ("Primary Exchange", "='Data Sheet'!$B$12", "@"),
@@ -2883,9 +3290,9 @@ def _build_executive_summary(
         ("Current Reported Book Equity" if is_bank else "Implied Enterprise Value (EV)", "='DCF'!C41", acct_fmt, True),
         ("Less: Net Claims (Debt + Leases + NCI - Cash - Inv)", "=(IF(ISNUMBER('DCF'!C44),'DCF'!C44,0)+IF(ISNUMBER('DCF'!C45),'DCF'!C45,0)+IF(ISNUMBER('DCF'!C46),'DCF'!C46,0)-IF(ISNUMBER('DCF'!C42),'DCF'!C42,0)-IF(ISNUMBER('DCF'!C43),'DCF'!C43,0))", acct_fmt, False),
         (f"Implied Equity Value ({'₹ Cr' if is_inr else currency})", "='DCF'!C47", acct_fmt, True),
-        ("Excess Return Fair Value / Share" if is_bank else "DCF Intrinsic Fair Value / Share", "='DCF'!C49", acct_fmt, True),
-        ("Comps Median Implied Share Price", f"={comps_px_ref}" if not str(comps_px_ref).startswith("=") else comps_px_ref, acct_fmt, True),
-        ("Current Trading Market Price", "='Data Sheet'!$B$8", acct_fmt, False),
+        ("Excess Return Fair Value / Share" if is_bank else "DCF Intrinsic Fair Value / Share", "='DCF'!C49", px_fmt, True),
+        ("Comps Weighted Implied Share Price", f"={comps_px_ref}" if not str(comps_px_ref).startswith("=") else comps_px_ref, px_fmt, True),
+        ("Current Trading Market Price", "='Data Sheet'!$B$8", px_fmt, False),
         ("Implied Upside / (Downside) %", "='DCF'!C51", NUM_FMT_PERCENTAGE, True),
         ("Institutional Valuation Stance", "='DCF'!C52", "@", True),
         ("Market-implied sustainable ROE (at current Ke)" if is_bank else "Market-implied 10-year sales CAGR at current WACC", f"={rev_dcf_cagr_ref}" if not str(rev_dcf_cagr_ref).startswith("=") else rev_dcf_cagr_ref, NUM_FMT_PERCENTAGE, True),
@@ -2894,8 +3301,8 @@ def _build_executive_summary(
         style_row_header(ws.cell(row=idx, column=1), lbl, is_bold=is_b)
         format_cell(ws.cell(row=idx, column=2), val, fmt, GREEN_LINK_BOLD if is_b else GREEN_LINK_FONT, fill=YELLOW_INPUT_FILL if idx == 21 else (HIGHLIGHT_FILL if idx in (16, 17, 19) else None))
 
-    # 3. 4-Pillar Risk Scorecard (Rows 22..27)
-    ws.cell(row=22, column=1, value="3. INSTITUTIONAL 4-PILLAR RISK SCORECARD").font = SECTION_LABEL_FONT
+    # 3. Formula-Driven 4-Pillar Risk Scorecard (Rows 22..27, Section 1.16)
+    ws.cell(row=22, column=1, value="3. INSTITUTIONAL 4-PILLAR RISK SCORECARD (FORMULA-DRIVEN)").font = SECTION_LABEL_FONT
     risk_data: Dict[str, Any] = {}
     try:
         r_res = calculate_risk_intelligence(company=company, periods=periods, skip_ai=True)
@@ -2904,29 +3311,27 @@ def _build_executive_summary(
         logger.warning(f"Risk scorecard calc note: {e}")
 
     pillars = risk_data.get("pillars") or {}
-    comp_score = _finite(risk_data.get("overall_score"))
-    comp_tier = risk_data.get("risk_level")
 
-    def _p_info(key: str) -> Tuple[Any, str]:
-        p = pillars.get(key) or {}
-        sc = _finite(p.get("pillar_score"))
-        tier = p.get("risk_level")
-        return (round(sc, 1) if sc is not None else None, f"{tier} Tier Risk" if tier else "Score unavailable")
+    def _p_score(key: str) -> Optional[float]:
+        sc = _finite((pillars.get(key) or {}).get("pillar_score"))
+        return round(sc, 1) if sc is not None else None
 
-    risk_items = [
-        ("1. Leverage & Liquidity Risk", *_p_info("leverage_liquidity")),
-        ("2. Profitability & Margin Stability", *_p_info("profitability_stability")),
-        ("3. Valuation Stretch Risk", *_p_info("valuation_stretch")),
-        ("4. Earnings Quality & Cash Conversion", *_p_info("earnings_quality")),
-        ("COMPOSITE RISK SCORE (0-100)", round(comp_score, 1) if comp_score is not None else None, f"Overall Tier: {comp_tier}" if comp_tier else "Unavailable"),
-    ]
-    for idx, (lbl, sc, desc) in enumerate(risk_items, start=23):
-        is_tot = idx == 27
-        style_row_header(ws.cell(row=idx, column=1), lbl, is_bold=is_tot)
-        format_cell(ws.cell(row=idx, column=2), sc, '0.0"/100"', BLACK_FORMULA_BOLD if is_tot else BLACK_FORMULA_FONT, fill=HIGHLIGHT_FILL if is_tot else None, border=TOTAL_BORDER if is_tot else DATA_BORDER)
-        ws.cell(row=idx, column=3, value=sanitize_text(desc)).font = MUTED_LABEL_FONT
+    for idx, (lbl, key) in [
+        (23, ("1. Leverage & Liquidity Risk", "leverage_liquidity")),
+        (24, ("2. Profitability & Margin Stability", "profitability_stability")),
+        (25, ("3. Valuation Stretch Risk", "valuation_stretch")),
+        (26, ("4. Earnings Quality & Cash Conversion", "earnings_quality")),
+    ]:
+        sc_v = _p_score(key)
+        style_row_header(ws.cell(row=idx, column=1), lbl, is_bold=False)
+        format_cell(ws.cell(row=idx, column=2), sc_v, '0.0"/100"', BLUE_INPUT_FONT)
+        format_cell(ws.cell(row=idx, column=3), f'=IF(ISNUMBER(B{idx}), IF(B{idx}>=75,"Low Tier Risk",IF(B{idx}>=50,"Moderate Tier Risk","Elevated Tier Risk")), "Score unavailable")', "@", BLACK_FORMULA_FONT, align="left")
 
-    # Pre-load Ownership so Quant Verdict Row 35 displays actual Promoter % instead of "Insiders N/A%"
+    style_row_header(ws.cell(row=27, column=1), "COMPOSITE RISK SCORE (0-100)", is_bold=True)
+    format_cell(ws.cell(row=27, column=2), '=IFERROR(AVERAGE(B23:B26), "")', '0.0"/100"', BLACK_FORMULA_BOLD, fill=HIGHLIGHT_FILL, border=TOTAL_BORDER)
+    format_cell(ws.cell(row=27, column=3), '=IF(ISNUMBER(B27), "Overall Tier: "&IF(B27>=75,"Low",IF(B27>=50,"Moderate","High"))&" ("&TEXT(B27,"0.0")&"/100)", "Unavailable")', "@", BLACK_FORMULA_BOLD, align="left")
+
+    # Pre-load Ownership
     own_data: Dict[str, Any] = {}
     try:
         own_data = get_company_ownership(clean_sym, db=db, company=company) or {}
@@ -2942,34 +3347,39 @@ def _build_executive_summary(
     sh_asof = shp.get("as_of") or "Latest"
     insider_sig = (own_data.get("insider_summary") or {}).get("net_signal") or "Neutral"
 
-    # Fix 7A: Section 4 — Quantitative Recommendation Verdict (Rows 29..35)
-    ws.cell(row=29, column=1, value="4. QUANTITATIVE VERDICT & MODEL RATING").font = SECTION_LABEL_FONT
+    # 4. Formula-Driven Quantitative Recommendation Verdict (Rows 29..35, Section 1.16)
+    ws.cell(row=29, column=1, value="4. QUANTITATIVE VERDICT & MODEL RATING (WEIGHTED FORMULA)").font = SECTION_LABEL_FONT
     rec_data: Dict[str, Any] = {}
     try:
         rec_data = calculate_recommendation(company, periods, db=db, include_live_ownership=False) or {}
     except Exception as e:
         logger.warning(f"Recommendation calc note in Executive Summary: {e}")
 
-    verdict_lbl = rec_data.get("verdict") or "HOLD"
-    verdict_score = _finite(rec_data.get("composite_score") if rec_data.get("composite_score") is not None else rec_data.get("score"))
-    style_row_header(ws.cell(row=30, column=1), f"Quant Rating: {verdict_lbl}", is_bold=True)
-    format_cell(ws.cell(row=30, column=2), round(verdict_score, 1) if verdict_score is not None else None, '0.0"/100"', BLACK_FORMULA_BOLD, fill=HIGHLIGHT_FILL, border=TOTAL_BORDER)
-    ws.cell(row=30, column=3, value=sanitize_text(rec_data.get("rating") or verdict_lbl)).font = SECTION_LABEL_FONT
+    style_row_header(ws.cell(row=30, column=1), "Quant Weighted Composite Score", is_bold=True)
+    format_cell(ws.cell(row=30, column=2), '=IFERROR(SUMPRODUCT(B31:B35, D31:D35)/MAX(0.01, SUM(D31:D35)), "")', '0.0"/100"', BLACK_FORMULA_BOLD, fill=HIGHLIGHT_FILL, border=TOTAL_BORDER)
+    format_cell(ws.cell(row=30, column=3), '=IF(ISNUMBER(B30), IF(B30>=70, "BUY / ACCUMULATE", IF(B30>=45, "HOLD", "REDUCE / SELL")), "HOLD")', "@", BLACK_FORMULA_BOLD, align="left")
+    ws.cell(row=30, column=4, value="Weight").font = MUTED_LABEL_FONT
 
     rec_pillars = rec_data.get("pillars") or []
-    for idx, rp in enumerate(rec_pillars[:5], start=31):
-        p_name = rp.get("name", "Pillar")
-        style_row_header(ws.cell(row=idx, column=1), f"  {p_name} ({rp.get('weight_pct', '')}%)", is_indent=True)
+    default_w = 0.20 if rec_pillars else 0.0
+    for idx in range(31, 36):
+        rp_idx = idx - 31
+        rp = rec_pillars[rp_idx] if rp_idx < len(rec_pillars) else {}
+        p_name = rp.get("name", f"Pillar {rp_idx + 1}")
+        wt_pct = _finite(rp.get("weight_pct"))
+        wt_val = round(wt_pct / 100.0, 4) if wt_pct is not None else default_w
+        style_row_header(ws.cell(row=idx, column=1), f"  {p_name} ({round(wt_val*100,0):.0f}%)", is_indent=True)
         sc = _finite(rp.get("score"))
-        format_cell(ws.cell(row=idx, column=2), round(sc, 1) if sc is not None else None, '0.0"/100"', BLACK_FORMULA_FONT)
-        summary_txt = rp.get("summary") or ""
-        if (rp.get("id") == "ownership" or "Ownership" in p_name) and prom_v is not None:
-            summary_txt = f"Promoters {prom_v:.1f}% | Signal: {insider_sig}"
-        ws.cell(row=idx, column=3, value=sanitize_text(summary_txt)).font = MUTED_LABEL_FONT
+        format_cell(ws.cell(row=idx, column=2), round(sc, 1) if sc is not None else None, '0.0"/100"', BLUE_INPUT_FONT)
+        format_cell(ws.cell(row=idx, column=4), wt_val, NUM_FMT_PERCENTAGE, BLUE_INPUT_FONT)
+        if rp.get("id") == "ownership" or "Ownership" in p_name or rp_idx == 4:
+            format_cell(ws.cell(row=idx, column=3), f'="Promoters "&IF(ISNUMBER(B38),TEXT(B38,"0.0%"),"n/a")&" | Signal: {insider_sig}"', "@", BLACK_FORMULA_FONT, align="left")
+        else:
+            summary_txt = rp.get("summary") or ""
+            ws.cell(row=idx, column=3, value=sanitize_text(summary_txt)).font = MUTED_LABEL_FONT
 
-    # Fix 7B: Section 5 — Shareholding Pattern Summary (Rows 37..40)
+    # 5. Shareholding Pattern Summary w/ 100% Sum Check (Rows 37..41)
     ws.cell(row=37, column=1, value="5. SHAREHOLDING PATTERN SUMMARY").font = SECTION_LABEL_FONT
-
     for rr, (lbl, val, note) in zip(
         [38, 39, 40],
         [
@@ -2982,7 +3392,38 @@ def _build_executive_summary(
         format_cell(ws.cell(row=rr, column=2), val, NUM_FMT_PERCENTAGE, BLUE_INPUT_BOLD)
         ws.cell(row=rr, column=3, value=sanitize_text(note)).font = MUTED_LABEL_FONT
 
-    # 6. Valuation Benchmark Comparison & Bar Chart (Cols E:F, dynamic sensitivity & base links)
+    style_row_header(ws.cell(row=41, column=1), "Total Reported Shareholding Sum Check", is_bold=True)
+    format_cell(ws.cell(row=41, column=2), "=SUM(B38:B40)", NUM_FMT_PERCENTAGE, BLACK_FORMULA_BOLD, fill=HIGHLIGHT_FILL, border=TOTAL_BORDER)
+    format_cell(ws.cell(row=41, column=3), '=IF(B41=0, "n/a - source unavailable", IF(ABS(B41-1.0)<=0.02, "OK: Shareholding sums to 100%", "CHECK: Shareholding sum <> 100%"))', "@", PASS_FONT, align="left")
+
+    # 6. Transparent Blended Valuation Rule & Model Disagreement Alert (Rows 43..49, Section 1.17)
+    ws.cell(row=43, column=1, value="6. BLENDED VALUATION DECISION RULE & VERDICT SYNTHESIS (SECTION 1.17)").font = SECTION_LABEL_FONT
+    style_row_header(ws.cell(row=44, column=1), "Blended Weights (DCF % / Comps %)", is_bold=True)
+    format_cell(ws.cell(row=44, column=2), 0.60, NUM_FMT_PERCENTAGE, BLUE_INPUT_BOLD, fill=YELLOW_INPUT_FILL)
+    format_cell(ws.cell(row=44, column=3), "=1-B44", NUM_FMT_PERCENTAGE, BLACK_FORMULA_BOLD, fill=ACCENT_FILL)
+    ws.cell(row=44, column=4, value="Adjustable DCF weight; Comps = 1 - DCF").font = MUTED_LABEL_FONT
+
+    style_row_header(ws.cell(row=45, column=1), "Operating Scenarios Prob-Weighted Fair Value", is_bold=False)
+    format_cell(ws.cell(row=45, column=2), "='DCF'!C74", px_fmt, GREEN_LINK_FONT)
+    ws.cell(row=45, column=3, value="Bear 25% / Base 50% / Bull 25%").font = MUTED_LABEL_FONT
+
+    style_row_header(ws.cell(row=46, column=1), "Blended Institutional Target Price", is_bold=True)
+    format_cell(ws.cell(row=46, column=2), '=IF(AND(ISNUMBER(B16),ISNUMBER(B17)), B16*B44+B17*C44, B16)', px_fmt, BLACK_FORMULA_BOLD, fill=HIGHLIGHT_FILL, border=TOTAL_BORDER)
+
+    style_row_header(ws.cell(row=47, column=1), "Blended Target Implied Upside / (Downside) %", is_bold=True)
+    format_cell(ws.cell(row=47, column=2), '=IF(AND(ISNUMBER(B46),ISNUMBER(B18),B18>0), (B46-B18)/B18, "")', NUM_FMT_PERCENTAGE, BLACK_FORMULA_BOLD)
+
+    style_row_header(ws.cell(row=48, column=1), "Final Blended Recommendation Verdict", is_bold=True)
+    format_cell(ws.cell(row=48, column=2), '=IF(ISNUMBER(B47), IF(B47>0.15, "BUY / ACCUMULATE", IF(B47<-0.10, "REDUCE / SELL", "HOLD")), "HOLD")', "@", BLACK_FORMULA_BOLD, fill=HIGHLIGHT_FILL)
+    format_cell(ws.cell(row=48, column=3), f'="Target "&IF(ISNUMBER(B46),TEXT(B46,"#,##0.00"),"n/a")&" ("&IF(ISNUMBER(B47),TEXT(B47,"0.0%"),"n/a")&" vs price) | Market implies "&IF(ISNUMBER(B21),TEXT(B21,"0.0%"),"n/a")&" CAGR/ROE"', "@", BLACK_FORMULA_FONT, align="left")
+
+    style_row_header(ws.cell(row=49, column=1), "DCF vs. Comps Model Disagreement Check (>40%)", is_bold=True)
+    format_cell(ws.cell(row=49, column=2), '=IF(AND(ISNUMBER(B16),ISNUMBER(B17),MAX(B16,B17)>0), ABS(B16-B17)/MAX(B16,B17), 0)', NUM_FMT_PERCENTAGE, BLACK_FORMULA_BOLD)
+    format_cell(ws.cell(row=49, column=3), '=IF(B49>0.40, "MODEL DISAGREEMENT: DCF & Comps diverge >40%", "OK: Valuation methods aligned")', "@", WARN_FONT, align="left")
+
+    ws.cell(row=51, column=1, value="DISCLAIMER: Institutional Research Workbook prepared by FinSight AI for analytical reference only — not investment advice. All values formula-linked.").font = MUTED_LABEL_FONT
+
+    # 7. Valuation Benchmark Comparison & Bar Chart (Cols E:F, Chart at G4 non-overlapping!)
     ws.cell(row=4, column=5, value="Valuation Metric").font = HEADER_FONT
     ws.cell(row=4, column=5).fill = NAVY_FILL
     ws.cell(row=4, column=6, value=f"Price ({px_lbl})").font = HEADER_FONT
@@ -2990,14 +3431,15 @@ def _build_executive_summary(
 
     chart_rows = [
         ("Current Price", "='Data Sheet'!$B$8"),
-        ("Comps Median", f"={comps_px_ref}" if not str(comps_px_ref).startswith("=") else comps_px_ref),
+        ("Comps Weighted", f"={comps_px_ref}" if not str(comps_px_ref).startswith("=") else comps_px_ref),
         ("Discount-rate Low (High WACC)", f"={sens_bear_ref}" if not str(sens_bear_ref).startswith("=") else sens_bear_ref),
         ("DCF Base Fair Value", f"={sens_base_ref}" if not str(sens_base_ref).startswith("=") else sens_base_ref),
         ("Discount-rate High (Low WACC)", f"={sens_bull_ref}" if not str(sens_bull_ref).startswith("=") else sens_bull_ref),
+        ("Blended Target Price", "=B46"),
     ]
     for idx, (m_lbl, m_val) in enumerate(chart_rows, start=5):
         ws.cell(row=idx, column=5, value=m_lbl).font = Font(name="Calibri", size=9, bold=True, color="0F172A")
-        format_cell(ws.cell(row=idx, column=6), m_val, acct_fmt, GREEN_LINK_FONT)
+        format_cell(ws.cell(row=idx, column=6), m_val, px_fmt, GREEN_LINK_FONT if "!" in str(m_val) else BLACK_FORMULA_BOLD)
 
     try:
         chart = BarChart()
@@ -3007,17 +3449,17 @@ def _build_executive_summary(
         chart.y_axis.title = f"Share Price ({px_lbl})"
         chart.x_axis.title = "Benchmark Valuation Target"
         chart.height = 10
-        chart.width = 15
+        chart.width = 16
         data = Reference(ws, min_col=6, min_row=4, max_row=4 + len(chart_rows))
         cats = Reference(ws, min_col=5, min_row=5, max_row=4 + len(chart_rows))
         chart.add_data(data, titles_from_data=True)
         chart.set_categories(cats)
         chart.legend = None
-        ws.add_chart(chart, "E11")
+        ws.add_chart(chart, "G4")
     except Exception as e:
         logger.warning(f"Executive summary chart generation note: {e}")
 
-    autofit_columns(ws, min_col=1, max_col=10)
+    autofit_columns(ws, min_col=1, max_col=11)
     return ws
 
 
@@ -3036,19 +3478,10 @@ def generate_financial_model_xlsx(
     valuation_date_override: Optional[dt.date] = None,
 ) -> io.BytesIO:
     """
-    Builds the complete 12-Tab Wall Street Investment Banking Financial Model (.xlsx):
-    1. Executive Summary
-    2. Data Sheet
-    3. HistoricalFS
-    4. Common Size
-    5. Ratio Analysis
-    6. Assumptions
-    7. Forecast
-    8. WACC
-    9. Intrinsic Growth
-    10. DCF (10Y 3-Phase FCFF or Bank Excess Return)
-    11. Reverse DCF
-    12. Comps_Val
+    Builds the complete 17-Tab Wall Street Investment Banking Financial Model (.xlsx):
+    Executive Summary, Checks, Assumption Log, Data Sheet, HistoricalFS, Common Size,
+    Ratio Analysis, Assumptions, Schedules, Forecast, BS_Forecast, CF_Forecast,
+    WACC, Intrinsic Growth, DCF, Reverse DCF, Comps_Val.
     """
     wb = openpyxl.Workbook()
     default_sheet = wb.active
@@ -3072,7 +3505,7 @@ def generate_financial_model_xlsx(
     num_hist = max(1, len(annual_list))
     latest_fy = annual_list[-1].get("fiscal_year") or 2026
 
-    # Build 15 tabs cleanly (including integrated Schedules, BS_Forecast, CF_Forecast)
+    # Build 17 institutional tabs
     _, latest_hist_col = _build_data_sheet(wb, company, annual_list, quarterly_list, quote)
     _build_historical_fs(wb, annual_list, currency)
     _build_common_size(wb, num_years=num_hist)
@@ -3083,9 +3516,9 @@ def generate_financial_model_xlsx(
     _build_forecast(wb, num_hist=num_hist, latest_hist_col=latest_hist_col, projection_years=horizon, latest_fy=latest_fy, currency=currency)
     _build_cf_forecast(wb, horizon=horizon, num_hist=num_hist, latest_hist_col=latest_hist_col, latest_fy=latest_fy, wacc_tax_row=wacc_tax_row, currency=currency)
     _build_bs_forecast(wb, horizon=horizon, latest_hist_col=latest_hist_col, latest_fy=latest_fy, currency=currency)
-    _build_intrinsic_growth(wb, num_hist=num_hist, wacc_tax_row=wacc_tax_row, currency=currency)
+    _build_intrinsic_growth(wb, num_hist=num_hist, wacc_tax_row=wacc_tax_row, wacc_final_row=wacc_final_row, currency=currency)
     ws_comps, comps_px_ref, comps_med_row, comps_q25_row, comps_q75_row = _build_comps_val(
-        wb, company, peers_list, num_hist=num_hist, latest_hist_col=latest_hist_col
+        wb, company, peers_list, num_hist=num_hist, latest_hist_col=latest_hist_col, quote=quote
     )
     ws_dcf, sens_bear_ref, sens_base_ref, sens_bull_ref = _build_dcf(
         wb,
@@ -3111,6 +3544,9 @@ def generate_financial_model_xlsx(
         wacc_tax_row=wacc_tax_row,
         wacc_final_row=wacc_final_row,
     )
+    comps_wt_sum_ref = comps_px_ref.replace("!F", "!H")
+    _build_checks(wb, num_hist=num_hist, horizon=horizon, wacc_final_row=wacc_final_row, wacc_ke_row=wacc_ke_row, comps_wt_sum_ref=comps_wt_sum_ref)
+    _build_assumption_log(wb, company, horizon=horizon, wacc_ke_row=wacc_ke_row)
     _build_executive_summary(
         wb,
         company,
@@ -3126,9 +3562,10 @@ def generate_financial_model_xlsx(
     if default_sheet and default_sheet in wb.worksheets:
         wb.remove(default_sheet)
 
-    # Order sheets logically: 3-Stmt Historical -> Assumptions -> Schedules/Forecast/BS/CF -> WACC/ROIC -> Valuation
     desired_order = [
         "Executive Summary",
+        "Checks",
+        "Assumption Log",
         "Data Sheet",
         "HistoricalFS",
         "Common Size",
@@ -3155,19 +3592,53 @@ def generate_financial_model_xlsx(
         "LatestDebt": f"'Data Sheet'!${latest_hist_col}$36",
         "MarginalTaxRate": f"'WACC'!$C${wacc_tax_row}",
         "FinalWACC": f"'WACC'!$C${wacc_final_row}",
+        "TerminalGrowthRate": "'DCF'!$C$9",
+        "ValuationDate": "'DCF'!$C$5",
+        "StubFactor": "'DCF'!$C$7",
         "DCFIntrinsicValue": "'DCF'!$C$49",
+        "CompsWeightedPrice": comps_px_ref.replace("!F", "!$F$"),
     }
     for n_key, n_ref in named_defs.items():
         wb.defined_names.add(DefinedName(name=n_key, attr_text=n_ref))
 
+    # Phase 3 (1.26): Executive Workbook Polish (Hide gridlines, role tab colors, print setup, freeze panes)
+    tab_colors = {
+        "Executive Summary": "0F172A",
+        "Checks": "15803D",
+        "Assumption Log": "475569",
+        "Data Sheet": "1D4ED8",
+        "HistoricalFS": "1D4ED8",
+        "Common Size": "1D4ED8",
+        "Ratio Analysis": "1D4ED8",
+        "Assumptions": "0F766E",
+        "Schedules": "0F766E",
+        "Forecast": "0F766E",
+        "BS_Forecast": "0F766E",
+        "CF_Forecast": "0F766E",
+        "WACC": "0F766E",
+        "Intrinsic Growth": "0F766E",
+        "DCF": "0F172A",
+        "Reverse DCF": "0F172A",
+        "Comps_Val": "0F172A",
+    }
+    freeze_defaults = {
+        "Assumptions": "C6",
+        "WACC": "C6",
+        "DCF": "C15",
+        "Comps_Val": "C6",
+        "Intrinsic Growth": "B6",
+    }
     for ws in wb.worksheets:
+        ws.views.sheetView[0].showGridLines = False
+        ws.sheet_properties.tabColor = tab_colors.get(ws.title, "334155")
+        if not ws.freeze_panes and ws.title in freeze_defaults:
+            ws.freeze_panes = freeze_defaults[ws.title]
         ws.page_setup.orientation = ws.ORIENTATION_LANDSCAPE
         ws.page_setup.paperSize = ws.PAPERSIZE_A4
         ws.page_setup.fitToWidth = 1
         ws.page_setup.fitToHeight = 0
         ws.sheet_properties.pageSetUpPr.fitToPage = True
 
-    # Pre-evaluate every formula in Python so Protected View / Drive / Mobile render cached <v> values immediately
     cached_map = populate_cached_map(wb)
     wb.calculation.calcMode = "auto"
     wb.calculation.fullCalcOnLoad = True

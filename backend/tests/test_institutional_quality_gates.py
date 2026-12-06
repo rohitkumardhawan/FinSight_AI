@@ -132,7 +132,7 @@ def test_gate4_peers_ranking():
 
 
 def test_gate5_xlsx_export_integrity():
-    """Gate 5: Excel export returns HTTP 200, 12 institutional tabs, and live Excel formulas."""
+    """Gate 5: Excel export returns HTTP 200, 17 institutional tabs, and live Excel formulas."""
     r = client.get("/api/companies/M%26M.NS/export/excel")
     assert r.status_code == 200
     assert r.headers["content-type"].startswith("application/vnd.openxmlformats-officedocument")
@@ -140,6 +140,8 @@ def test_gate5_xlsx_export_integrity():
     wb = openpyxl.load_workbook(io.BytesIO(r.content))
     expected = [
         "Executive Summary",
+        "Checks",
+        "Assumption Log",
         "Data Sheet",
         "HistoricalFS",
         "Common Size",

@@ -47,6 +47,8 @@ from tests.test_phase1_financial_integrity import ExcelFormulaEvaluator
 
 EXPECTED_TABS = [
     "Executive Summary",
+    "Checks",
+    "Assumption Log",
     "Data Sheet",
     "HistoricalFS",
     "Common Size",
@@ -500,7 +502,7 @@ def _audit_workbook(content_bytes: bytes):
                         else:
                             assert c_val == res
     assert eval_count > 400
-    for f_sh in ("Executive Summary", "HistoricalFS", "Common Size", "Ratio Analysis", "Schedules", "Forecast", "BS_Forecast", "CF_Forecast", "WACC", "Intrinsic Growth", "DCF", "Reverse DCF", "Comps_Val"):
+    for f_sh in ("Executive Summary", "Checks", "Assumption Log", "HistoricalFS", "Common Size", "Ratio Analysis", "Schedules", "Forecast", "BS_Forecast", "CF_Forecast", "WACC", "Intrinsic Growth", "DCF", "Reverse DCF", "Comps_Val"):
         assert cached_by_sheet[f_sh] > 0, f"Sheet {f_sh} has 0 cached <v> values!"
         assert cached_by_sheet[f_sh] == expected_non_empty_by_sheet[f_sh]
 
@@ -719,14 +721,16 @@ def test_excel_export_asianpaint_and_infy_full_reconciliation():
             assert isinstance(ev_ap.eval_cell("Comps_Val", f"N{r_75}"), float)
             assert isinstance(ev_ap.eval_cell("Comps_Val", f"N{r_25}"), float)
 
-            # Quant Verdict, Reverse DCF implied CAGR, Row 35 Promoter % summary & Shareholding Summary on Executive Summary
+            # Quant Verdict (Formula-driven), Reverse DCF implied CAGR, Row 35 Promoter % & Shareholding Sum Check on Executive Summary
             ws_exec = wb_ap["Executive Summary"]
             assert isinstance(ev_ap.eval_cell("Executive Summary", "B21"), float)
-            assert ws_exec["A29"].value == "4. QUANTITATIVE VERDICT & MODEL RATING"
-            assert isinstance(ws_exec["B30"].value, (int, float))
-            assert "Promoters " in str(ws_exec["C35"].value) and "N/A%" not in str(ws_exec["C35"].value)
+            assert ws_exec["A29"].value.startswith("4. QUANTITATIVE VERDICT")
+            assert isinstance(ev_ap.eval_cell("Executive Summary", "B30"), (int, float))
+            assert "Promoters " in str(ev_ap.eval_cell("Executive Summary", "C35")) and "N/A%" not in str(ev_ap.eval_cell("Executive Summary", "C35"))
             assert ws_exec["A37"].value == "5. SHAREHOLDING PATTERN SUMMARY"
             assert isinstance(ws_exec["B38"].value, (int, float))
+            assert "14/14 CHECKS PASS" in str(ev_ap.eval_cell("Executive Summary", "H2"))
+            assert wb_ap["Data Sheet"]["B10"].value == '=IF(AND(ISNUMBER(B8),ISNUMBER(B9)), B8*B9, "")'
 
             # 2. INFY.NS via /export/excel
             r_infy = client.get("/api/companies/INFY.NS/export/excel")
@@ -919,12 +923,21 @@ def test_phase1_berger_and_bank_excess_return_models(monkeypatch):
         assert wb_b["Forecast"]["H12"].value == "=Schedules!D18"  # Interest from Debt schedule
         assert wb_b["DCF"]["C20"].value == "=Schedules!D26"       # dNWC from DSO/DIO/DPO days schedule
 
+        # Phase 3 (1.16-1.26) Acceptance Checks on BERGEPAINT.NS: Checks banner, Matrix 2 center parity, Scenarios, Blended Verdict, Weights, Gridlines
+        assert ev_b.eval_cell("Checks", "C5") == "14/14 CHECKS PASS"
+        assert ev_b.eval_cell("Executive Summary", "H2") == "MODEL INTEGRITY: 14/14 CHECKS PASS"
+        assert abs(ev_b.eval_cell("DCF", "C72") - ev_b.eval_cell("DCF", "C49")) < 0.05
+        assert ev_b.eval_cell("DCF", "C71") < ev_b.eval_cell("DCF", "C72") < ev_b.eval_cell("DCF", "C73")
+        assert abs(ev_b.eval_cell("DCF", "E81") - ev_b.eval_cell("DCF", "C49")) < 0.05
+        assert isinstance(ev_b.eval_cell("Executive Summary", "B46"), (int, float))
+        assert all(not wb_b[s_n].views.sheetView[0].showGridLines for s_n in wb_b.sheetnames)
+
         # 5Y horizon with Apr 1 val date must discount TV at N-0.5 = 4.5 (Acceptance Test 1 parity)
         buf_5y = generate_financial_model_xlsx(berger, b_periods, db, projection_years=5, valuation_date_override=_date(2026, 4, 1))
         _, ev_5y = _audit_workbook(buf_5y.getvalue())
         assert abs(ev_5y.eval_cell("DCF", "C34") - 4.5) < 0.01
 
-        # Bank Excess Return + P/B-ROE model for HDFCBANK.NS
+        # Bank Excess Return + P/B-ROE model for HDFCBANK.NS + un-unlevered beta CHK-08 pass
         h_periods = db.query(FinancialPeriod).filter(FinancialPeriod.company_id == hdfc.id).order_by(FinancialPeriod.fiscal_year.asc()).all()
         buf_bank = generate_financial_model_xlsx(hdfc, h_periods, db)
         wb_h, ev_h = _audit_workbook(buf_bank.getvalue())
@@ -932,5 +945,6 @@ def test_phase1_berger_and_bank_excess_return_models(monkeypatch):
         assert ev_h.eval_cell("DCF", "C49") > 0
         assert abs(ev_h.eval_cell("DCF", "E66") - ev_h.eval_cell("DCF", "C49")) < 0.05
         assert wb_h["Executive Summary"]["B10"].value == "Bank Excess Return + P/B-ROE"
+        assert ev_h.eval_cell("Checks", "C5") == "14/14 CHECKS PASS"
     finally:
         db.close()

@@ -103,6 +103,15 @@ class WorkbookFormulaEvaluator:
         finally:
             self.visiting.discard(key)
 
+    @staticmethod
+    def _is_range_ref(token: str) -> bool:
+        return bool(
+            re.fullmatch(
+                r"(?:(?:'[^']+'|[A-Za-z0-9_]+)!)?\$?[A-Z]{1,3}\$?\d+:\$?[A-Z]{1,3}\$?\d+",
+                token.strip(),
+            )
+        )
+
     def _expand_range_2d(self, rng_expr: str, default_sheet: str) -> List[List[Any]]:
         if "!" in rng_expr:
             sh, ref = rng_expr.split("!", 1)
@@ -213,20 +222,22 @@ class WorkbookFormulaEvaluator:
                 if "%" in fmt:
                     decimals = fmt.split(".")[1].count("0") if "." in fmt else 0
                     return f"{num * 100:.{decimals}f}%"
-                decimals = fmt.split(".")[1].count("0") if "." in fmt else 0
-                if "," in fmt:
-                    return f"{num:,.{decimals}f}"
-                return f"{num:.{decimals}f}"
+                clean_fmt = fmt.replace('"', "").replace("\\", "")
+                decimals = clean_fmt.split(".")[1].rstrip("x% ,#0").count("0") if "." in clean_fmt else 0
+                suffix = "x" if clean_fmt.endswith("x") else ""
+                if "," in clean_fmt:
+                    return f"{num:,.{decimals}f}{suffix}"
+                return f"{num:.{decimals}f}{suffix}"
             if name_u == "SUM":
                 total = 0.0
                 for a in args:
-                    vals = self._expand_range(a, sheet) if ":" in a else [self._eval_expr(a, sheet)]
+                    vals = self._expand_range(a, sheet) if self._is_range_ref(a) else [self._eval_expr(a, sheet)]
                     for v in vals:
                         if isinstance(v, (int, float)) and not isinstance(v, bool):
                             total += float(v)
                 return total
             if name_u == "SUMPRODUCT":
-                arrays = [self._expand_range(a, sheet) if ":" in a else [self._eval_expr(a, sheet)] for a in args]
+                arrays = [self._expand_range(a, sheet) if self._is_range_ref(a) else [self._eval_expr(a, sheet)] for a in args]
                 length = min(len(ar) for ar in arrays) if arrays else 0
                 tot = 0.0
                 for idx_r in range(length):
@@ -237,7 +248,7 @@ class WorkbookFormulaEvaluator:
                     tot += prod
                 return tot
             if name_u in ("COUNT", "COUNTA", "COUNTIF"):
-                vals = self._expand_range(args[0], sheet) if ":" in args[0] else [self._eval_expr(args[0], sheet)]
+                vals = self._expand_range(args[0], sheet) if self._is_range_ref(args[0]) else [self._eval_expr(args[0], sheet)]
                 if name_u == "COUNT":
                     return sum(1 for v in vals if isinstance(v, (int, float)) and not isinstance(v, bool))
                 if name_u == "COUNTA":
@@ -302,12 +313,12 @@ class WorkbookFormulaEvaluator:
                 return best_idx
             if name_u in ("MEDIAN", "MIN", "MAX", "AVERAGE", "PERCENTILE.INC", "QUARTILE"):
                 nums: List[float] = []
-                if ":" in args[0] and len(args) == 1 or name_u in ("PERCENTILE.INC", "QUARTILE"):
-                    target = self._expand_range(args[0], sheet) if ":" in args[0] else [self._eval_expr(args[0], sheet)]
+                if (self._is_range_ref(args[0]) and len(args) == 1) or name_u in ("PERCENTILE.INC", "QUARTILE"):
+                    target = self._expand_range(args[0], sheet) if self._is_range_ref(args[0]) else [self._eval_expr(args[0], sheet)]
                 else:
                     target = []
                     for a in args:
-                        target.extend(self._expand_range(a, sheet) if ":" in a else [self._eval_expr(a, sheet)])
+                        target.extend(self._expand_range(a, sheet) if self._is_range_ref(a) else [self._eval_expr(a, sheet)])
                 for v in target:
                     if isinstance(v, (int, float)) and not isinstance(v, bool):
                         nums.append(float(v))
@@ -351,6 +362,43 @@ class WorkbookFormulaEvaluator:
             raise ValueError(f"#NAME? unsupported function {name}")
 
         s = expr.replace("^", "**")
+
+        # Handle top-level Excel string concatenation (&) outside quotes and parentheses
+        concat_parts: List[str] = []
+        cur_p: List[str] = []
+        depth_p, in_qp = 0, False
+        for ch_p in s:
+            if ch_p == '"':
+                in_qp = not in_qp
+                cur_p.append(ch_p)
+            elif not in_qp:
+                if ch_p == "(":
+                    depth_p += 1
+                    cur_p.append(ch_p)
+                elif ch_p == ")":
+                    depth_p = max(0, depth_p - 1)
+                    cur_p.append(ch_p)
+                elif ch_p == "&" and depth_p == 0:
+                    concat_parts.append("".join(cur_p).strip())
+                    cur_p = []
+                else:
+                    cur_p.append(ch_p)
+            else:
+                cur_p.append(ch_p)
+        if concat_parts:
+            concat_parts.append("".join(cur_p).strip())
+            rendered: List[str] = []
+            for p_str in concat_parts:
+                pv = self._eval_expr(p_str, sheet)
+                if pv is None:
+                    rendered.append("")
+                elif isinstance(pv, bool):
+                    rendered.append("TRUE" if pv else "FALSE")
+                elif isinstance(pv, float) and pv.is_integer():
+                    rendered.append(str(int(pv)))
+                else:
+                    rendered.append(str(pv))
+            return "".join(rendered)
         m_top = re.match(r"^([A-Z][A-Z0-9_.]*)\((.*)\)$", s, flags=re.IGNORECASE | re.DOTALL)
         if m_top:
             depth = 0
