@@ -105,6 +105,58 @@ def _build_compact_verdict(company: Company, orm_periods: List[FinancialPeriod],
         return None
 
 
+def _sync_scenarios_with_dcf(
+    company: Company,
+    orm_periods: List[FinancialPeriod],
+    scenarios_dict: Any,
+    symbol_clean: str,
+) -> Dict[str, Any]:
+    """Anchors /analysis scenarios card on the exact same live DCF/BFSI Excess Return engine as /dcf and /report/preview."""
+    synced = dict(scenarios_dict) if isinstance(scenarios_dict, dict) else {}
+    try:
+        now_mono = time.monotonic()
+        cached_dcf = _DCF_DEFAULT_CACHE.get(symbol_clean)
+        if cached_dcf and (now_mono - cached_dcf[1]) < _FAST_CACHE_TTL:
+            dcf_obj = cached_dcf[0]
+        else:
+            dcf_obj = calculate_dcf(company, orm_periods)
+            _DCF_DEFAULT_CACHE[symbol_clean] = (dcf_obj, now_mono)
+
+        base_price = round(float(dcf_obj.intrinsic_value), 2)
+        sens_vals: List[float] = []
+        sens_obj = getattr(dcf_obj, "sensitivity_matrix", None)
+        if sens_obj and getattr(sens_obj, "matrix", None):
+            for row in sens_obj.matrix:
+                for val in row:
+                    if val is not None:
+                        try:
+                            fv = float(val)
+                            if fv > 0:
+                                sens_vals.append(fv)
+                        except (TypeError, ValueError):
+                            pass
+
+        worst_price = round(min(sens_vals), 2) if sens_vals else round(base_price * 0.85, 2)
+        best_price = round(max(sens_vals), 2) if sens_vals else round(base_price * 1.20, 2)
+        cmp_price = float(getattr(dcf_obj, "current_price", 0.0) or 0.0)
+
+        synced["base_case_price"] = base_price
+        synced["worst_case_price"] = worst_price
+        synced["best_case_price"] = best_price
+        if cmp_price > 0:
+            synced["upside_best_pct"] = round(((best_price - cmp_price) / cmp_price) * 100.0, 2)
+            synced["downside_worst_pct"] = round(((worst_price - cmp_price) / cmp_price) * 100.0, 2)
+        synced["valuation_model"] = getattr(dcf_obj, "valuation_model", "FCFF_DCF")
+        synced["is_bfsi"] = synced["valuation_model"] == "BANK_EXCESS_RETURN"
+        if getattr(dcf_obj, "historical_cagr", None) is not None and "base_case" not in synced:
+            synced["base_case"] = {"fair_value": base_price}
+        elif isinstance(synced.get("base_case"), dict):
+            synced["base_case"] = {**synced["base_case"], "fair_value": base_price}
+    except Exception as exc:
+        logger.debug(f"Scenario DCF sync warning for {symbol_clean}: {exc}")
+    return synced
+
+
 def _bg_refresh_quote(symbol_clean: str) -> None:
     """Non-blocking background quote refresh for stale-while-revalidate cached companies."""
     if SessionLocal is None:
@@ -569,6 +621,7 @@ def get_or_fetch_company_analysis(
                             cached_scenarios["trailing_pe"] = canonical_pe
                     except Exception:
                         pass
+                cached_scenarios = _sync_scenarios_with_dcf(company, list(company.periods or []), cached_scenarios, symbol_clean)
 
                 norm_exch = "NSE" if (symbol_clean.endswith(".NS") or (company.exchange or "").upper() == "NSI") else (company.exchange or "GLOBAL")
 
@@ -764,13 +817,14 @@ def get_or_fetch_company_analysis(
     # 6. Index RAG chunks into pgvector asynchronously (never block initial API response)
     threading.Thread(target=_bg_index_rag_chunks, args=(company.id, parsed), daemon=True).start()
 
-    # Synchronize canonical trailing_pe on live parsed scenarios
+    # Synchronize canonical trailing_pe and live DCF/BFSI scenarios on live parsed scenarios
     live_pe = parsed.raw_metadata.get("trailing_pe")
     if live_pe and parsed.scenarios and isinstance(parsed.scenarios, dict):
         try:
             parsed.scenarios["trailing_pe"] = round(float(live_pe), 2)
         except Exception:
             pass
+    parsed.scenarios = _sync_scenarios_with_dcf(company, orm_periods, parsed.scenarios, symbol_clean)
 
     compact_verdict = _build_compact_verdict(company, orm_periods, symbol_clean)
     payload_live = sanitize_floats({

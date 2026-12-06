@@ -518,10 +518,10 @@ export const VerdictOwnershipView: React.FC<VerdictOwnershipViewProps> = ({ tick
                 </text>
               </svg>
 
-              <div className="w-full flex items-center justify-between text-[10px] font-mono text-slate-500 mt-1 px-3">
-                <span>0 (SELL)</span>
-                <span>50 (HOLD)</span>
-                <span>100 (BUY)</span>
+              <div className="w-full flex items-center justify-between text-[10px] font-mono text-slate-500 mt-1 px-2">
+                <span>0 (CAUTIOUS)</span>
+                <span>50 (NEUTRAL)</span>
+                <span>100 (CONSTRUCTIVE)</span>
               </div>
             </div>
 

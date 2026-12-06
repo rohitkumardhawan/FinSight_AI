@@ -559,8 +559,10 @@ def calculate_recommendation(
 
     # Guarantee 3–4 concrete bullets on both sides without fabricating numbers
     if len(bull_candidates) < 3:
-        if opm_pct is not None:
+        if opm_pct is not None and not is_bank:
             bull_candidates.append((50, f"Current operating margin stands at {opm_pct:.1f}% on verified latest annual financials."))
+        if is_bank and roe_pct is not None:
+            bull_candidates.append((50, f"Trailing Return on Equity (ROE) stands at {roe_pct:.1f}% on verified latest annual financials."))
         if risk.overall_score <= 50:
             bull_candidates.append((48, f"Balanced composite risk profile scored at {risk.overall_score:.0f}/100 ({risk.risk_level} Risk)."))
         if yoy_rev_growth_pct is not None:
@@ -568,17 +570,24 @@ def calculate_recommendation(
         if market_cap:
             bull_candidates.append((40, f"Established listed scale with market capitalization of {currency} {market_cap / (1e7 if currency == 'INR' else 1e6):,.0f} {'Cr' if currency == 'INR' else 'M'}."))
 
+    ke_rate_pct = (getattr(dcf, "cost_of_equity", None) or dcf.wacc) * 100.0
     if len(bear_candidates) < 3:
         if risk.overall_score > 30:
             bear_candidates.append((52, f"Composite institutional Risk Score sits at {risk.overall_score:.0f}/100 ({risk.risk_level} Risk), requiring ongoing monitoring."))
         if dcf_upside_pct < 15.0:
-            bear_candidates.append((48, f"DCF fair value sensitivity remains exposed to WACC ({dcf.wacc*100:.1f}%) and terminal growth ({dcf.terminal_growth_rate*100:.1f}%) shifts."))
-        if margin_3y_delta_pp is not None and margin_3y_delta_pp < 1.0:
+            if is_bank:
+                bear_candidates.append((48, f"BFSI Excess Return valuation sensitivity remains exposed to Cost of Equity (Ke) ({ke_rate_pct:.1f}%) and normalized ROE shifts."))
+            else:
+                bear_candidates.append((48, f"DCF fair value sensitivity remains exposed to WACC ({dcf.wacc*100:.1f}%) and terminal growth ({dcf.terminal_growth_rate*100:.1f}%) shifts."))
+        if margin_3y_delta_pp is not None and margin_3y_delta_pp < 1.0 and not is_bank:
             bear_candidates.append((45, f"Limited 3-year operating margin expansion ({margin_3y_delta_pp:+.1f} pp) amidst sector competition."))
         elif yoy_eps_growth_pct is not None:
             bear_candidates.append((42, f"Latest YoY earnings growth at {yoy_eps_growth_pct:+.1f}% warrants tracking next-quarter execution."))
         if len(bear_candidates) < 3:
-            bear_candidates.append((38, f"DCF terminal value relies on long-term WACC ({dcf.wacc*100:.1f}%) and perpetual growth ({dcf.terminal_growth_rate*100:.1f}%) discipline."))
+            if is_bank:
+                bear_candidates.append((38, f"Excess Return model depends on sustaining long-term ROE spread above Cost of Equity (Ke) ({ke_rate_pct:.1f}%)."))
+            else:
+                bear_candidates.append((38, f"DCF terminal value relies on long-term WACC ({dcf.wacc*100:.1f}%) and perpetual growth ({dcf.terminal_growth_rate*100:.1f}%) discipline."))
 
     bull_candidates.sort(key=lambda x: x[0], reverse=True)
     bear_candidates.sort(key=lambda x: x[0], reverse=True)
@@ -591,7 +600,7 @@ def calculate_recommendation(
             "name": "Valuation",
             "weight_pct": 30,
             "score": valuation_score,
-            "summary": f"DCF implied {dcf_upside_pct:+.1f}% upside | {mult_label}",
+            "summary": f"{'Excess Return' if is_bank else 'DCF'} implied {dcf_upside_pct:+.1f}% upside | {mult_label}",
         },
         {
             "id": "profitability",

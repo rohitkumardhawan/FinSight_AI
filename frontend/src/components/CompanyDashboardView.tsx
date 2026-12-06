@@ -634,6 +634,15 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
   const kpis = auto_insights?.kpis || auto_insights?.kpi_cards || [];
   const curSymbol = getCurrencySymbol(currency);
   const normExchange = normalizeExchange(exchange, symbol);
+  const isBank = (() => {
+    const sec = String(quote?.sector || data?.sector || '').toLowerCase();
+    const ind = String(quote?.industry || data?.industry || '').toLowerCase();
+    const sym = String(symbol || symbolOrId || '').toUpperCase();
+    if (/financial|bank|insurance|nbfc|credit|capital markets/.test(sec) || /financial|bank|insurance|nbfc|credit|capital markets/.test(ind)) {
+      return true;
+    }
+    return ['HDFCBANK', 'ICICIBANK', 'SBIN', 'AXISBANK', 'KOTAKBANK', 'INDUSINDBK', 'BANKBARODA', 'PNB', 'IDFCFIRSTB', 'FEDERALBNK', 'AUBANK', 'BANDHANBNK', 'YESBANK', 'RBLBANK', 'CANBK', 'UNIONBANK', 'BAJFINANCE', 'BAJAJFINSV', 'CHOLAFIN', 'SHRIRAMFIN', 'MUTHOOTFIN', 'JIOFIN', 'PFC', 'RECLTD', 'SBILIFE', 'HDFCLIFE', 'ICICIPRULI', 'ICICIGI'].some((p) => sym.startsWith(p));
+  })();
 
   const latestPeriod = annualPeriods.length > 0 ? annualPeriods[annualPeriods.length - 1] : (displayPeriods[displayPeriods.length - 1] || {});
   const latestOpm = latestPeriod.opm_pct ?? (latestPeriod.operating_income && latestPeriod.revenue ? (latestPeriod.operating_income / latestPeriod.revenue) * 100 : null);
@@ -1355,8 +1364,8 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
               "Is cash generation healthy?",
               "Summarize key financial risks",
               "Explain valuation vs peers",
-              "What drove the OPM expansion or contraction?",
-              "Analyze balance sheet solvency & debt burden"
+              isBank ? "What drove ROE and net profit trends?" : "What drove the OPM expansion or contraction?",
+              isBank ? "Analyze capital adequacy & book equity growth" : "Analyze balance sheet solvency & debt burden"
             ].map((pText, i) => (
               <button
                 key={i}
@@ -1480,10 +1489,12 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
                 <span className="text-slate-400 font-sans">Market Cap</span>
                 <span className="text-slate-200 whitespace-nowrap tabular-nums">{formatFinancialValue(quote?.market_cap, currency, { compact: true })}</span>
               </div>
-              <div className="flex justify-between items-center py-1 border-b border-navy-800/40">
-                <span className="text-slate-400 font-sans">Operating Margin (OPM)</span>
-                <span className="text-emerald-400 font-bold">{formatPercent(latestOpm)}</span>
-              </div>
+              {!isBank && (
+                <div className="flex justify-between items-center py-1 border-b border-navy-800/40">
+                  <span className="text-slate-400 font-sans">Operating Margin (OPM)</span>
+                  <span className="text-emerald-400 font-bold">{formatPercent(latestOpm)}</span>
+                </div>
+              )}
               <div className="flex justify-between items-center py-1 border-b border-navy-800/40">
                 <span className="text-slate-400 font-sans">Net Margin</span>
                 <span className="text-emerald-400 font-bold">{formatPercent(latestNetMargin)}</span>
@@ -1721,14 +1732,16 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
             </div>
 
             {/* Base Case */}
-            {scenarios.base_case_price && (
+            {(scenarios.base_case_price ?? data?.overview_verdict?.dcf_intrinsic_value) != null && (
               <div className="bg-[#0C0E14] border border-sky-500/20 rounded-xl p-4">
-                <div className="text-[10px] uppercase font-bold text-sky-400 tracking-wider">Base Case Target</div>
-                <div className="text-xl font-bold font-mono text-sky-300 mt-1 tabular-nums">
-                  {formatPerShare(scenarios.base_case_price, currency)}
+                <div className="text-[10px] uppercase font-bold text-sky-400 tracking-wider">
+                  {scenarios.is_bfsi || isBank ? 'Excess Return Base Fair Value' : 'Base Case Target'}
+                </div>
+                <div className="text-xl font-bold font-mono text-sky-300 mt-1 tabular-nums whitespace-nowrap">
+                  {formatPerShare(scenarios.base_case_price ?? data?.overview_verdict?.dcf_intrinsic_value, currency)}
                 </div>
                 <div className="text-[10px] text-slate-400 mt-1 font-mono">
-                  Median Growth & Valuation Multiple
+                  {scenarios.is_bfsi || isBank ? 'BFSI 2-Stage Excess Return Model' : 'Median Growth & Valuation Multiple'}
                 </div>
               </div>
             )}
@@ -1879,7 +1892,7 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
             return shouldParentheses ? `(${absPct}%)` : `${absPct}%`;
           }
 
-          return formatAccountingValue(val, currency, isDeduction);
+          return formatAccountingValue(val, currency, isDeduction, { compact: true });
         };
 
         return (
@@ -2005,49 +2018,53 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
                       ))}
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-white/[0.04] font-mono tabular-nums">
+                  <tbody className="divide-y divide-white/[0.04] font-mono tabular-nums whitespace-nowrap">
                     <tr className="hover:bg-white/[0.03] transition-colors">
                       <td className="py-2.5 px-4 text-white font-sans font-semibold sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06]">Total Revenue</td>
                       {stmtPeriods.map((p: any, idx: number) => (
-                        <td key={idx} className="py-2.5 px-4 text-right text-slate-200">
+                        <td key={idx} className="py-2.5 px-4 text-right text-slate-200 whitespace-nowrap">
                           {renderSection4Cell(p.revenue, p.revenue, false)}
                         </td>
                       ))}
                     </tr>
-                    <tr className="hover:bg-white/[0.03] transition-colors">
-                      <td className="py-2.5 px-4 text-slate-300 font-sans sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06] pl-8">(-) Cost of Goods Sold</td>
-                      {stmtPeriods.map((p: any, idx: number) => {
-                        const cogs = p.cost_of_revenue ?? (p.revenue != null && p.gross_profit != null ? p.revenue - p.gross_profit : null);
-                        return (
-                          <td key={idx} className="py-2.5 px-4 text-right text-rose-300/85">
-                            {renderSection4Cell(cogs, p.revenue, true)}
-                          </td>
-                        );
-                      })}
-                    </tr>
-                    <tr className="bg-cyan-500/[0.03] hover:bg-cyan-500/[0.06] transition-colors">
-                      <td className="py-2.5 px-4 text-cyan-200 font-sans font-semibold sticky left-0 bg-[#131b20] z-10 border-r border-white/[0.06]">= Gross Profit</td>
-                      {stmtPeriods.map((p: any, idx: number) => {
-                        const gp = p.gross_profit ?? (p.revenue != null && p.cost_of_revenue != null ? p.revenue - p.cost_of_revenue : null);
-                        return (
-                          <td key={idx} className="py-2.5 px-4 text-right text-cyan-200 font-semibold">
-                            {renderSection4Cell(gp, p.revenue, false)}
-                          </td>
-                        );
-                      })}
-                    </tr>
-                    <tr className="hover:bg-white/[0.03] transition-colors">
-                      <td className="py-2.5 px-4 text-slate-300 font-sans italic text-xs sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06] pl-8">Gross Margin %</td>
-                      {stmtPeriods.map((p: any, idx: number) => {
-                        const gp = p.gross_profit ?? (p.revenue != null && p.cost_of_revenue != null ? p.revenue - p.cost_of_revenue : null);
-                        const gm = p.gross_margin_pct ?? (gp != null && p.revenue ? (gp / p.revenue) * 100 : null);
-                        return (
-                          <td key={idx} className="py-2.5 px-4 text-right text-cyan-400 font-semibold">
-                            {renderSection4Cell(gm, p.revenue, false, true)}
-                          </td>
-                        );
-                      })}
-                    </tr>
+                    {!isBank && (
+                      <>
+                        <tr className="hover:bg-white/[0.03] transition-colors">
+                          <td className="py-2.5 px-4 text-slate-300 font-sans sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06] pl-8">(-) Cost of Goods Sold</td>
+                          {stmtPeriods.map((p: any, idx: number) => {
+                            const cogs = p.cost_of_revenue ?? (p.revenue != null && p.gross_profit != null ? p.revenue - p.gross_profit : null);
+                            return (
+                              <td key={idx} className="py-2.5 px-4 text-right text-rose-300/85 whitespace-nowrap">
+                                {renderSection4Cell(cogs, p.revenue, true)}
+                              </td>
+                            );
+                          })}
+                        </tr>
+                        <tr className="bg-cyan-500/[0.03] hover:bg-cyan-500/[0.06] transition-colors">
+                          <td className="py-2.5 px-4 text-cyan-200 font-sans font-semibold sticky left-0 bg-[#131b20] z-10 border-r border-white/[0.06]">= Gross Profit</td>
+                          {stmtPeriods.map((p: any, idx: number) => {
+                            const gp = p.gross_profit ?? (p.revenue != null && p.cost_of_revenue != null ? p.revenue - p.cost_of_revenue : null);
+                            return (
+                              <td key={idx} className="py-2.5 px-4 text-right text-cyan-200 font-semibold whitespace-nowrap">
+                                {renderSection4Cell(gp, p.revenue, false)}
+                              </td>
+                            );
+                          })}
+                        </tr>
+                        <tr className="hover:bg-white/[0.03] transition-colors">
+                          <td className="py-2.5 px-4 text-slate-300 font-sans italic text-xs sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06] pl-8">Gross Margin %</td>
+                          {stmtPeriods.map((p: any, idx: number) => {
+                            const gp = p.gross_profit ?? (p.revenue != null && p.cost_of_revenue != null ? p.revenue - p.cost_of_revenue : null);
+                            const gm = p.gross_margin_pct ?? (gp != null && p.revenue ? (gp / p.revenue) * 100 : null);
+                            return (
+                              <td key={idx} className="py-2.5 px-4 text-right text-cyan-400 font-semibold whitespace-nowrap">
+                                {renderSection4Cell(gm, p.revenue, false, true)}
+                              </td>
+                            );
+                          })}
+                        </tr>
+                      </>
+                    )}
                     <tr className="hover:bg-white/[0.03] transition-colors">
                       <td className="py-2.5 px-4 text-slate-300 font-sans sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06] pl-8">(-) Operating Expenses (excl. D&A)</td>
                       {stmtPeriods.map((p: any, idx: number) => {
@@ -2057,65 +2074,73 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
                         const eb = p.ebitda ?? (p.operating_income != null ? p.operating_income + da : null);
                         const opex = gp != null && eb != null ? gp - eb : (p.operating_expenses != null ? Math.max(0, p.operating_expenses - da) : null);
                         return (
-                          <td key={idx} className="py-2.5 px-4 text-right text-rose-300/85">
+                          <td key={idx} className="py-2.5 px-4 text-right text-rose-300/85 whitespace-nowrap">
                             {renderSection4Cell(opex, p.revenue, true)}
                           </td>
                         );
                       })}
                     </tr>
-                    <tr className="bg-sky-500/[0.03] hover:bg-sky-500/[0.06] transition-colors">
-                      <td className="py-2.5 px-4 text-sky-200 font-sans font-bold sticky left-0 bg-[#141822] z-10 border-r border-white/[0.06]">= EBITDA</td>
-                      {stmtPeriods.map((p: any, idx: number) => {
-                        const ebitdaVal = p.ebitda ?? (p.operating_income != null ? p.operating_income + Math.abs(p.depreciation_amortization || 0) : null);
-                        return (
-                          <td key={idx} className="py-2.5 px-4 text-right text-sky-200 font-bold">
-                            {renderSection4Cell(ebitdaVal, p.revenue, false)}
-                          </td>
-                        );
-                      })}
-                    </tr>
-                    <tr className="hover:bg-white/[0.03] transition-colors">
-                      <td className="py-2.5 px-4 text-slate-300 font-sans italic text-xs sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06] pl-8">EBITDA Margin %</td>
-                      {stmtPeriods.map((p: any, idx: number) => {
-                        const ebitdaVal = p.ebitda ?? (p.operating_income != null ? p.operating_income + Math.abs(p.depreciation_amortization || 0) : null);
-                        const em = p.ebitda_margin_pct ?? (ebitdaVal != null && p.revenue ? (ebitdaVal / p.revenue) * 100 : null);
-                        return (
-                          <td key={idx} className="py-2.5 px-4 text-right text-indigo-400 font-semibold">
-                            {renderSection4Cell(em, p.revenue, false, true)}
-                          </td>
-                        );
-                      })}
-                    </tr>
+                    {!isBank && (
+                      <>
+                        <tr className="bg-sky-500/[0.03] hover:bg-sky-500/[0.06] transition-colors">
+                          <td className="py-2.5 px-4 text-sky-200 font-sans font-bold sticky left-0 bg-[#141822] z-10 border-r border-white/[0.06]">= EBITDA</td>
+                          {stmtPeriods.map((p: any, idx: number) => {
+                            const ebitdaVal = p.ebitda ?? (p.operating_income != null ? p.operating_income + Math.abs(p.depreciation_amortization || 0) : null);
+                            return (
+                              <td key={idx} className="py-2.5 px-4 text-right text-sky-200 font-bold whitespace-nowrap">
+                                {renderSection4Cell(ebitdaVal, p.revenue, false)}
+                              </td>
+                            );
+                          })}
+                        </tr>
+                        <tr className="hover:bg-white/[0.03] transition-colors">
+                          <td className="py-2.5 px-4 text-slate-300 font-sans italic text-xs sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06] pl-8">EBITDA Margin %</td>
+                          {stmtPeriods.map((p: any, idx: number) => {
+                            const ebitdaVal = p.ebitda ?? (p.operating_income != null ? p.operating_income + Math.abs(p.depreciation_amortization || 0) : null);
+                            const em = p.ebitda_margin_pct ?? (ebitdaVal != null && p.revenue ? (ebitdaVal / p.revenue) * 100 : null);
+                            return (
+                              <td key={idx} className="py-2.5 px-4 text-right text-indigo-400 font-semibold whitespace-nowrap">
+                                {renderSection4Cell(em, p.revenue, false, true)}
+                              </td>
+                            );
+                          })}
+                        </tr>
+                      </>
+                    )}
                     <tr className="hover:bg-white/[0.03] transition-colors">
                       <td className="py-2.5 px-4 text-slate-300 font-sans sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06] pl-8">(-) Depreciation & Amortization</td>
                       {stmtPeriods.map((p: any, idx: number) => {
                         const da = p.depreciation_amortization != null ? Math.abs(p.depreciation_amortization) : null;
                         return (
-                          <td key={idx} className="py-2.5 px-4 text-right text-rose-300/85">
+                          <td key={idx} className="py-2.5 px-4 text-right text-rose-300/85 whitespace-nowrap">
                             {renderSection4Cell(da, p.revenue, true)}
                           </td>
                         );
                       })}
                     </tr>
-                    <tr className="bg-sky-500/[0.04] border-b border-white/[0.06] hover:bg-sky-500/[0.07] transition-colors">
-                      <td className="py-2.5 px-4 text-sky-300 font-sans font-bold sticky left-0 bg-[#141822] z-10 border-r border-white/[0.06]">= Operating Income (EBIT)</td>
-                      {stmtPeriods.map((p: any, idx: number) => (
-                        <td key={idx} className="py-2.5 px-4 text-right text-sky-200 font-bold">
-                          {renderSection4Cell(p.operating_income, p.revenue, false)}
-                        </td>
-                      ))}
-                    </tr>
-                    <tr className="hover:bg-white/[0.03] transition-colors">
-                      <td className="py-2.5 px-4 text-slate-300 font-sans italic text-xs sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06] pl-8">Operating Margin (OPM %)</td>
-                      {stmtPeriods.map((p: any, idx: number) => {
-                        const opmVal = p.opm_pct ?? (p.operating_income && p.revenue ? (p.operating_income / p.revenue) * 100 : null);
-                        return (
-                          <td key={idx} className="py-2.5 px-4 text-right text-sky-400 font-semibold">
-                            {renderSection4Cell(opmVal, p.revenue, false, true)}
-                          </td>
-                        );
-                      })}
-                    </tr>
+                    {!isBank && (
+                      <>
+                        <tr className="bg-sky-500/[0.04] border-b border-white/[0.06] hover:bg-sky-500/[0.07] transition-colors">
+                          <td className="py-2.5 px-4 text-sky-300 font-sans font-bold sticky left-0 bg-[#141822] z-10 border-r border-white/[0.06]">= Operating Income (EBIT)</td>
+                          {stmtPeriods.map((p: any, idx: number) => (
+                            <td key={idx} className="py-2.5 px-4 text-right text-sky-200 font-bold whitespace-nowrap">
+                              {renderSection4Cell(p.operating_income, p.revenue, false)}
+                            </td>
+                          ))}
+                        </tr>
+                        <tr className="hover:bg-white/[0.03] transition-colors">
+                          <td className="py-2.5 px-4 text-slate-300 font-sans italic text-xs sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06] pl-8">Operating Margin (OPM %)</td>
+                          {stmtPeriods.map((p: any, idx: number) => {
+                            const opmVal = p.opm_pct ?? (p.operating_income && p.revenue ? (p.operating_income / p.revenue) * 100 : null);
+                            return (
+                              <td key={idx} className="py-2.5 px-4 text-right text-sky-400 font-semibold whitespace-nowrap">
+                                {renderSection4Cell(opmVal, p.revenue, false, true)}
+                              </td>
+                            );
+                          })}
+                        </tr>
+                      </>
+                    )}
                     <tr className="hover:bg-white/[0.03] transition-colors">
                       <td className="py-2.5 px-4 text-slate-300 font-sans sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06] pl-8">(+) Other Income / (Expense)</td>
                       {stmtPeriods.map((p: any, idx: number) => {
@@ -2242,7 +2267,7 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
                       ))}
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-white/[0.04] font-mono tabular-nums">
+                  <tbody className="divide-y divide-white/[0.04] font-mono tabular-nums whitespace-nowrap">
                     <tr className="hover:bg-white/[0.03] transition-colors">
                       <td className="py-2.5 px-4 text-slate-300 font-sans sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06] pl-8">Cash & Cash Equivalents</td>
                       {stmtPeriods.map((p: any, idx: number) => (
@@ -2251,38 +2276,42 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
                         </td>
                       ))}
                     </tr>
-                    <tr className="hover:bg-white/[0.03] transition-colors">
-                      <td className="py-2.5 px-4 text-slate-300 font-sans sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06] pl-8">Trade Accounts Receivable</td>
-                      {stmtPeriods.map((p: any, idx: number) => (
-                        <td key={idx} className="py-2.5 px-4 text-right text-slate-200">
-                          {renderSection4Cell(p.receivables, p.total_assets, false)}
-                        </td>
-                      ))}
-                    </tr>
-                    <tr className="hover:bg-white/[0.03] transition-colors">
-                      <td className="py-2.5 px-4 text-slate-300 font-sans sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06] pl-8">Inventories</td>
-                      {stmtPeriods.map((p: any, idx: number) => (
-                        <td key={idx} className="py-2.5 px-4 text-right text-slate-200">
-                          {renderSection4Cell(p.inventory, p.total_assets, false)}
-                        </td>
-                      ))}
-                    </tr>
-                    <tr className="hover:bg-white/[0.03] transition-colors">
-                      <td className="py-2.5 px-4 text-slate-300 font-sans sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06] pl-8">Other Current Assets</td>
-                      {stmtPeriods.map((p: any, idx: number) => (
-                        <td key={idx} className="py-2.5 px-4 text-right text-slate-200">
-                          {renderSection4Cell(p.other_current_assets, p.total_assets, false)}
-                        </td>
-                      ))}
-                    </tr>
-                    <tr className="bg-sky-500/[0.03] hover:bg-sky-500/[0.06] transition-colors">
-                      <td className="py-2.5 px-4 text-sky-200 font-sans font-semibold sticky left-0 bg-[#141822] z-10 border-r border-white/[0.06]">= Total Current Assets</td>
-                      {stmtPeriods.map((p: any, idx: number) => (
-                        <td key={idx} className="py-2.5 px-4 text-right text-sky-200 font-semibold">
-                          {renderSection4Cell(p.current_assets, p.total_assets, false)}
-                        </td>
-                      ))}
-                    </tr>
+                    {!isBank && (
+                      <>
+                        <tr className="hover:bg-white/[0.03] transition-colors">
+                          <td className="py-2.5 px-4 text-slate-300 font-sans sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06] pl-8">Trade Accounts Receivable</td>
+                          {stmtPeriods.map((p: any, idx: number) => (
+                            <td key={idx} className="py-2.5 px-4 text-right text-slate-200">
+                              {renderSection4Cell(p.receivables, p.total_assets, false)}
+                            </td>
+                          ))}
+                        </tr>
+                        <tr className="hover:bg-white/[0.03] transition-colors">
+                          <td className="py-2.5 px-4 text-slate-300 font-sans sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06] pl-8">Inventories</td>
+                          {stmtPeriods.map((p: any, idx: number) => (
+                            <td key={idx} className="py-2.5 px-4 text-right text-slate-200">
+                              {renderSection4Cell(p.inventory, p.total_assets, false)}
+                            </td>
+                          ))}
+                        </tr>
+                        <tr className="hover:bg-white/[0.03] transition-colors">
+                          <td className="py-2.5 px-4 text-slate-300 font-sans sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06] pl-8">Other Current Assets</td>
+                          {stmtPeriods.map((p: any, idx: number) => (
+                            <td key={idx} className="py-2.5 px-4 text-right text-slate-200">
+                              {renderSection4Cell(p.other_current_assets, p.total_assets, false)}
+                            </td>
+                          ))}
+                        </tr>
+                        <tr className="bg-sky-500/[0.03] hover:bg-sky-500/[0.06] transition-colors">
+                          <td className="py-2.5 px-4 text-sky-200 font-sans font-semibold sticky left-0 bg-[#141822] z-10 border-r border-white/[0.06]">= Total Current Assets</td>
+                          {stmtPeriods.map((p: any, idx: number) => (
+                            <td key={idx} className="py-2.5 px-4 text-right text-sky-200 font-semibold">
+                              {renderSection4Cell(p.current_assets, p.total_assets, false)}
+                            </td>
+                          ))}
+                        </tr>
+                      </>
+                    )}
                     <tr className="hover:bg-white/[0.03] transition-colors">
                       <td className="py-2.5 px-4 text-slate-300 font-sans sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06] pl-8">Property, Plant & Equipment (Net PPE)</td>
                       {stmtPeriods.map((p: any, idx: number) => (
@@ -2429,7 +2458,7 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
                       ))}
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-white/[0.04] font-mono tabular-nums">
+                  <tbody className="divide-y divide-white/[0.04] font-mono tabular-nums whitespace-nowrap">
                     <tr className="hover:bg-white/[0.03] transition-colors">
                       <td className="py-2.5 px-4 text-emerald-400 font-sans font-bold sticky left-0 bg-[#121c1a] z-10 border-r border-white/[0.06]">Cash Flow from Operations (OCF)</td>
                       {stmtPeriods.map((p: any, idx: number) => (
@@ -2495,18 +2524,20 @@ export const CompanyDashboardView: React.FC<CompanyDashboardViewProps> = ({
                         </td>
                       ))}
                     </tr>
-                    <tr className="hover:bg-white/[0.03] transition-colors">
-                      <td className="py-2.5 px-4 text-slate-300 font-sans italic text-xs sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06] pl-8">CFO / EBITDA Cash Conversion %</td>
-                      {stmtPeriods.map((p: any, idx: number) => {
-                        const eb = p.ebitda ?? (p.operating_income != null ? p.operating_income + Math.abs(p.depreciation_amortization || 0) : null);
-                        const conv = p.operating_cash_flow != null && eb && eb > 0 ? (p.operating_cash_flow / eb) * 100 : null;
-                        return (
-                          <td key={idx} className="py-2.5 px-4 text-right text-emerald-400 font-semibold">
-                            {renderSection4Cell(conv, p.revenue, false, true)}
-                          </td>
-                        );
-                      })}
-                    </tr>
+                    {!isBank && (
+                      <tr className="hover:bg-white/[0.03] transition-colors">
+                        <td className="py-2.5 px-4 text-slate-300 font-sans italic text-xs sticky left-0 bg-[#11141B] z-10 border-r border-white/[0.06] pl-8">CFO / EBITDA Cash Conversion %</td>
+                        {stmtPeriods.map((p: any, idx: number) => {
+                          const eb = p.ebitda ?? (p.operating_income != null ? p.operating_income + Math.abs(p.depreciation_amortization || 0) : null);
+                          const conv = p.operating_cash_flow != null && eb && eb > 0 ? (p.operating_cash_flow / eb) * 100 : null;
+                          return (
+                            <td key={idx} className="py-2.5 px-4 text-right text-emerald-400 font-semibold whitespace-nowrap">
+                              {renderSection4Cell(conv, p.revenue, false, true)}
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    )}
                   </tbody>
                 </table>
               )}

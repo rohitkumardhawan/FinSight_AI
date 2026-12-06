@@ -561,21 +561,39 @@ export const FinancialRatiosView: React.FC<FinancialRatiosViewProps> = ({
           {/* Primary KPI Cards (Latest Annual FY Overview with Period Badge) */}
           {latestAnnualPeriod && (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-              <div className="bg-navy-900 border border-navy-800 rounded-xl p-4">
-                <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                  <span>Operating Margin (OPM)</span>
-                  <span className="px-1.5 py-0.5 text-[10px] font-bold bg-navy-800 text-gold-400 border border-gold-500/20 rounded">
-                    {annualPeriodBadge}
-                  </span>
+              {isBank ? (
+                <div className="bg-navy-900 border border-navy-800 rounded-xl p-4">
+                  <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                    <span>Return on Equity (ROE)</span>
+                    <span className="px-1.5 py-0.5 text-[10px] font-bold bg-navy-800 text-gold-400 border border-gold-500/20 rounded">
+                      {annualPeriodBadge}
+                    </span>
+                  </div>
+                  <div className="text-2xl font-bold font-mono text-white mt-1 tabular-nums">
+                    {formatPercent(getROE(latestAnnualPeriod))}
+                  </div>
+                  <div className="mt-2 flex items-center gap-1.5 text-xs text-gold-400">
+                    <Zap className="h-3.5 w-3.5" />
+                    <span>Annual Capital Return</span>
+                  </div>
                 </div>
-                <div className="text-2xl font-bold font-mono text-white mt-1">
-                  {formatPercent(getOperatingMargin(latestAnnualPeriod))}
+              ) : (
+                <div className="bg-navy-900 border border-navy-800 rounded-xl p-4">
+                  <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                    <span>Operating Margin (OPM)</span>
+                    <span className="px-1.5 py-0.5 text-[10px] font-bold bg-navy-800 text-gold-400 border border-gold-500/20 rounded">
+                      {annualPeriodBadge}
+                    </span>
+                  </div>
+                  <div className="text-2xl font-bold font-mono text-white mt-1 tabular-nums">
+                    {formatPercent(getOperatingMargin(latestAnnualPeriod))}
+                  </div>
+                  <div className="mt-2 flex items-center gap-1.5 text-xs text-emerald-400">
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                    <span>Core Operational Efficiency</span>
+                  </div>
                 </div>
-                <div className="mt-2 flex items-center gap-1.5 text-xs text-emerald-400">
-                  <ShieldCheck className="h-3.5 w-3.5" />
-                  <span>Core Operational Efficiency</span>
-                </div>
-              </div>
+              )}
 
               <div className="bg-navy-900 border border-navy-800 rounded-xl p-4">
                 <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-slate-400">
@@ -584,7 +602,7 @@ export const FinancialRatiosView: React.FC<FinancialRatiosViewProps> = ({
                     {annualPeriodBadge}
                   </span>
                 </div>
-                <div className="text-2xl font-bold font-mono text-white mt-1">
+                <div className="text-2xl font-bold font-mono text-white mt-1 tabular-nums">
                   {formatPercent(getNetMargin(latestAnnualPeriod))}
                 </div>
                 <div className="mt-2 flex items-center gap-1.5 text-xs text-emerald-400">
@@ -593,21 +611,39 @@ export const FinancialRatiosView: React.FC<FinancialRatiosViewProps> = ({
                 </div>
               </div>
 
-              <div className="bg-navy-900 border border-navy-800 rounded-xl p-4">
-                <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                  <span>Return on Equity (ROE)</span>
-                  <span className="px-1.5 py-0.5 text-[10px] font-bold bg-navy-800 text-gold-400 border border-gold-500/20 rounded">
-                    {annualPeriodBadge}
-                  </span>
+              {isBank ? (
+                <div className="bg-navy-900 border border-navy-800 rounded-xl p-4">
+                  <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                    <span>Return on Assets (ROA)</span>
+                    <span className="px-1.5 py-0.5 text-[10px] font-bold bg-navy-800 text-gold-400 border border-gold-500/20 rounded">
+                      {annualPeriodBadge}
+                    </span>
+                  </div>
+                  <div className="text-2xl font-bold font-mono text-white mt-1 tabular-nums">
+                    {formatPercent(getROA(latestAnnualPeriod))}
+                  </div>
+                  <div className="mt-2 flex items-center gap-1.5 text-xs text-cyan-400">
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                    <span>BFSI Balance Sheet Yield</span>
+                  </div>
                 </div>
-                <div className="text-2xl font-bold font-mono text-white mt-1">
-                  {formatPercent(getROE(latestAnnualPeriod))}
+              ) : (
+                <div className="bg-navy-900 border border-navy-800 rounded-xl p-4">
+                  <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                    <span>Return on Equity (ROE)</span>
+                    <span className="px-1.5 py-0.5 text-[10px] font-bold bg-navy-800 text-gold-400 border border-gold-500/20 rounded">
+                      {annualPeriodBadge}
+                    </span>
+                  </div>
+                  <div className="text-2xl font-bold font-mono text-white mt-1 tabular-nums">
+                    {formatPercent(getROE(latestAnnualPeriod))}
+                  </div>
+                  <div className="mt-2 flex items-center gap-1.5 text-xs text-gold-400">
+                    <Zap className="h-3.5 w-3.5" />
+                    <span>Annual Capital Return</span>
+                  </div>
                 </div>
-                <div className="mt-2 flex items-center gap-1.5 text-xs text-gold-400">
-                  <Zap className="h-3.5 w-3.5" />
-                  <span>Annual Capital Return</span>
-                </div>
-              </div>
+              )}
 
               <div className="bg-navy-900 border border-navy-800 rounded-xl p-4">
                 <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-slate-400">
